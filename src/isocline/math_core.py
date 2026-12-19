@@ -740,6 +740,20 @@ def signal_free_kurtosis_and_geff(
     # Use full-support genes (W_dg > 0 on all D rows) whenever present so excluded all-zero blocks
     # never inflate u4/u2^2 by D/D_active; if no gene has full support, normalize by each gene's active row count.
     w_val = W_dg[:, valid] > 0.0
+    # Leverage-one rows have no residual variance. Drop them from both the
+    # observed moments and the Gaussian reference using the same support.
+    row_has_residual = (1.0 - h_w) > np.finfo(h_w.dtype).eps * max(D, p)
+    if not np.all(row_has_residual):
+        diag_p = diag_p[row_has_residual]
+        Rv = Rv[row_has_residual]
+        w_val = w_val[row_has_residual]
+        Q_w = Q_w[row_has_residual]
+        h_w = h_w[row_has_residual]
+        if block_id is not None:
+            bid = bid[row_has_residual]
+            h_blk = h_blk[row_has_residual]
+            sw = sw[row_has_residual]
+        D = len(diag_p)
     full_sup = np.all(w_val, axis=0)
     if np.any(full_sup):
         Rv_k = Rv[:, full_sup]
