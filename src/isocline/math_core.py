@@ -997,19 +997,19 @@ def smyth_phipson_eb(
     }
 
 
-def _inv_mills(a: np.ndarray) -> np.ndarray:
-    out = np.empty_like(a)
-    hi = a > -5.0
-    out[hi] = np.exp(-0.5 * a[hi] ** 2) / (np.sqrt(2.0 * np.pi) * np.maximum(special.ndtr(a[hi]), 1e-300))
-    lo = ~hi
-    if np.any(lo):
-        al = a[lo]
-        out[lo] = -al - 1.0 / al
-    return out
-
-
 def asymmetric_ash_shrink(beta_hat: np.ndarray, se_hat: np.ndarray, df_vec: np.ndarray):
-    """Zero-tuning Asymmetric Unimodal Student-t Scale-Mixture NPMLE shrinkage."""
+    """Zero-tuning symmetric zero-centered Normal scale-mixture shrinkage (capped EM).
+
+    The historical name `asymmetric_ash_shrink` is preserved for API compatibility.
+    Prior components are a point mass at zero plus symmetric Normals N(0, w_k^2)
+    on a finite geometric grid, with Student-t uncertainty folded into an effective
+    SE. Unlike decoupled one-sided half-normals (which maximize marginal likelihood
+    by explaining a small global shift as all-same-sign effects, crushing pi_0
+    toward 0 and flipping signs of opposite-sign effects), tying weight symmetrically
+    around zero guarantees sign preservation and lfsr >= 0.5 at beta_hat == 0.
+    Under large global shifts relative to SE (e.g., |shift| >= SE), any zero-centered
+    prior still interprets part of the shift as nonzero variance.
+    """
     beta = np.asarray(beta_hat, dtype=np.float64)
     se = np.asarray(se_hat, dtype=np.float64)
     df = np.asarray(df_vec, dtype=np.float64)
@@ -1045,17 +1045,17 @@ def asymmetric_ash_shrink(beta_hat: np.ndarray, se_hat: np.ndarray, df_vec: np.n
     K = len(w_grid)
 
     s2 = se_eff ** 2
-    L0 = stats.norm.pdf(bv, 0.0, se_eff)
     v_tot = s2[:, None] + w2[None, :]
     sd_tot = np.sqrt(v_tot)
-    base_pdf = np.exp(-0.5 * np.minimum((bv[:, None] ** 2) / v_tot, 700.0)) / (np.sqrt(2.0 * np.pi) * sd_tot)
-    arg = (bv[:, None] * w_grid[None, :]) / (se_eff[:, None] * sd_tot)
-    L_mat = np.maximum(
-        np.concatenate([L0[:, None], 2.0 * base_pdf * special.ndtr(arg), 2.0 * base_pdf * special.ndtr(-arg)], axis=1),
-        1e-300,
-    )
+    # Row-max subtraction in log space preserves exact relative component weights
+    # without clamping large |z| rows where narrow components would otherwise tie.
+    log_L0 = -0.5 * (bv ** 2) / s2 - np.log(se_eff)
+    log_Lk = -0.5 * (bv[:, None] ** 2) / v_tot - np.log(sd_tot)
+    log_L = np.concatenate([log_L0[:, None], log_Lk], axis=1)
+    log_L -= np.max(log_L, axis=1, keepdims=True)
+    L_mat = np.exp(log_L)
 
-    pi = np.full(1 + 2 * K, 0.5 / (2 * K))
+    pi = np.full(1 + K, 0.5 / K)
     pi[0] = 0.5
     n_v = float(len(bv))
     for _ in range(400):
@@ -1074,19 +1074,15 @@ def asymmetric_ash_shrink(beta_hat: np.ndarray, se_hat: np.ndarray, df_vec: np.n
 
     mu_k = bv[:, None] * (w2[None, :] / v_tot)
     tau_k = se_eff[:, None] * w_grid[None, :] / sd_tot
-    alpha_pos = mu_k / np.maximum(tau_k, 1e-12)
-    im_pos = _inv_mills(alpha_pos)
-    im_neg = _inv_mills(-alpha_pos)
-    m_pos = np.maximum(0.0, mu_k + tau_k * im_pos)
-    m_neg = -np.maximum(0.0, -mu_k + tau_k * im_neg)
-    e2_pos = mu_k ** 2 + tau_k ** 2 + mu_k * tau_k * im_pos
-    e2_neg = mu_k ** 2 + tau_k ** 2 - mu_k * tau_k * im_neg
+    alpha_k = mu_k / np.maximum(tau_k, 1e-12)
 
-    W0, W_pos, W_neg = W[:, 0], W[:, 1:1 + K], W[:, 1 + K:]
-    post_mean = np.sum(W_pos * m_pos, axis=1) + np.sum(W_neg * m_neg, axis=1)
-    post_e2 = np.sum(W_pos * e2_pos, axis=1) + np.sum(W_neg * e2_neg, axis=1)
-    post_sd = np.sqrt(np.maximum(post_e2 - post_mean ** 2, 1e-12))
-    lfsr_v = np.clip(np.minimum(W0 + W_neg.sum(axis=1), W0 + W_pos.sum(axis=1)), 0.0, 1.0)
+    W0, W_k = W[:, 0], W[:, 1:]
+    post_mean = np.sum(W_k * mu_k, axis=1)
+    post_var = W0 * (post_mean ** 2) + np.sum(W_k * ((mu_k - post_mean[:, None]) ** 2 + tau_k ** 2), axis=1)
+    post_sd = np.sqrt(np.maximum(post_var, 1e-12))
+    p_neg = W0 + np.sum(W_k * special.ndtr(-alpha_k), axis=1)
+    p_pos = W0 + np.sum(W_k * special.ndtr(alpha_k), axis=1)
+    lfsr_v = np.clip(np.minimum(p_neg, p_pos), 0.0, 1.0)
 
     out_mean = np.zeros(G, dtype=np.float64)
     out_sd = se.copy()
