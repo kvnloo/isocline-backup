@@ -10,6 +10,13 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__INTEL_LLVM_COMPILER) && (__GNUC__ >= 7) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__AVX512F__) && (!defined(__FINITE_MATH_ONLY__) || !__FINITE_MATH_ONLY__)
+#include <immintrin.h>
+#define ISOCLINE_PAIRWISE_SIMD_DISPATCH 1
+#else
+#define ISOCLINE_PAIRWISE_SIMD_DISPATCH 0
+#endif
 #include <algorithm>
 #include <limits>
 
@@ -326,82 +333,599 @@ struct PairState {
     double curv;
 };
 
-inline void pairwise_em_newton_step(
-    int64_t Ga, const int64_t* act_idx,
-    const double* c1, const double* c2, const double* p1, const double* p2,
-    const double* o1, const double* o2,
-    double k1, double k2, double log_L_ratio,
+struct PairGenePrecomp {
+    std::vector<double> y1, y2, ph1, ph2, r1, r2, y1_r1, y2_r2;
+    std::vector<double> C0, ph_sum, y1_ph2, y2_ph1, odiff;
+    std::vector<double> y1_ly1, y2_ly2, inv_yr1, inv_yr2;
+    void reserve(size_t G) {
+        y1.reserve(G); y2.reserve(G); ph1.reserve(G); ph2.reserve(G);
+        r1.reserve(G); r2.reserve(G); y1_r1.reserve(G); y2_r2.reserve(G);
+        C0.reserve(G); ph_sum.reserve(G); y1_ph2.reserve(G); y2_ph1.reserve(G);
+        odiff.reserve(G); y1_ly1.reserve(G); y2_ly2.reserve(G);
+        inv_yr1.reserve(G); inv_yr2.reserve(G);
+    }
+    void clear() {
+        y1.clear(); y2.clear(); ph1.clear(); ph2.clear();
+        r1.clear(); r2.clear(); y1_r1.clear(); y2_r2.clear();
+        C0.clear(); ph_sum.clear(); y1_ph2.clear(); y2_ph1.clear();
+        odiff.clear(); y1_ly1.clear(); y2_ly2.clear();
+        inv_yr1.clear(); inv_yr2.clear();
+    }
+};
+
+
+#if ISOCLINE_PAIRWISE_SIMD_DISPATCH
+
+#define ISOCLINE_DEFINE_PAIRWISE_PACKET_BODY(W, VEC, MASK, LOADU, STOREU, SET1, ADD, SUB, MUL, DIV, SQRT, LT, LE, GE, GT, ANDV, ANDM, ORM, BLEND, MTEST, MALL, ABSV, ZEROV) \
+    const VEC v_zero = ZEROV(); \
+    const VEC v_one = SET1(1.0); \
+    const VEC v_neg_one = SET1(-1.0); \
+    const VEC v_two = SET1(2.0); \
+    const VEC v_four = SET1(4.0); \
+    const VEC v_half = SET1(0.5); \
+    const VEC v_1e30 = SET1(1e-30); \
+    const VEC v_1e12 = SET1(1e-12); \
+    const VEC v_1e15 = SET1(1e-15); \
+    const VEC v_1e300 = SET1(1e-300); \
+    const VEC v_1e140 = SET1(1e140); \
+    const VEC v_1e280 = SET1(1e280); \
+    const VEC v_0p08 = SET1(0.08); \
+    const VEC v_0p12 = SET1(0.12); \
+    const VEC v_8p5 = SET1(8.5); \
+    const VEC v_neg8p5 = SET1(-8.5); \
+    const VEC v_0p055 = SET1(0.055); \
+    const VEC v_inv_k1 = SET1(inv_k1); \
+    const VEC v_inv_k2 = SET1(inv_k2); \
+    const VEC v_k1_s = SET1(k1_s); \
+    const VEC v_k2_s = SET1(k2_s); \
+    const VEC v_pi0_c = SET1(pi0_c); \
+    const VEC v_inv_s2pi = SET1(inv_sqrt_2pi); \
+    const VEC v_c1_3 = SET1(1.0 / 3.0), v_c1_4 = SET1(0.25), v_c1_5 = SET1(0.2); \
+    const VEC v_c1_6 = SET1(1.0 / 6.0), v_c1_7 = SET1(1.0 / 7.0), v_c1_8 = SET1(0.125), v_c1_9 = SET1(1.0 / 9.0); \
+    const VEC v_c1_24 = SET1(1.0 / 24.0), v_c1_120 = SET1(1.0 / 120.0), v_c1_720 = SET1(1.0 / 720.0), v_c1_5040 = SET1(1.0 / 5040.0); \
+    const VEC v_three = SET1(3.0), v_six = SET1(6.0), v_ten = SET1(10.0), v_fifteen = SET1(15.0); \
+    const VEC v_p_base = SET1(p_base), v_q_base = SET1(q_base), v_pq_base = SET1(pq_base); \
+    const VEC v_klin_base = SET1(k_lin_base), v_lp_base = SET1(log_p_base), v_lq_base = SET1(log_q_base); \
+    VEC v_inv_vt[8], v_sphi[8], v_dm_sphi[8], v_pip[8], v_pin[8]; \
+    for (int kk = 0; kk < 8; ++kk) { \
+        v_inv_vt[kk] = SET1(inv_vt[kk]); \
+        v_sphi[kk] = SET1(sphi[kk]); \
+        v_dm_sphi[kk] = SET1(dm_sphi[kk]); \
+        v_pip[kk] = SET1(pi_pos_cb[kk]); \
+        v_pin[kk] = SET1(pi_neg_cb[kk]); \
+    } \
+    alignas(64) double buf_a[W], buf_b[W], buf_c[W], buf_d[W], buf_e[W], buf_f[W]; \
+    alignas(64) double b_r0[W], b_curv[W], b_grad[W], b_np[8][W], b_nn[8][W]; \
+    int64_t idx = 0; \
+    for (; Ga - idx >= (W); idx += (W)) { \
+        const VEC vy1 = LOADU(py1 + idx); \
+        const VEC vy2 = LOADU(py2 + idx); \
+        const VEC vph1 = LOADU(pph1 + idx); \
+        const VEC vph2 = LOADU(pph2 + idx); \
+        VEC vp = v_p_base, vq = v_q_base, vpq = v_pq_base, vk_lin = v_klin_base; \
+        VEC vlp = v_lp_base, vlq = v_lq_base; \
+        if (has_off) { \
+            for (int j = 0; j < (W); ++j) { \
+                const double pj = expit_clamped(log_L_ratio + in.delta + podiff[idx + j]); \
+                const double qj = 1.0 - pj; \
+                buf_a[j] = pj; \
+                buf_b[j] = std::log(std::max(pj, 1e-300)); \
+                buf_c[j] = std::log(std::max(qj, 1e-300)); \
+            } \
+            vp = LOADU(buf_a); \
+            vq = SUB(v_one, vp); \
+            vpq = MUL(vp, vq); \
+            vk_lin = ADD(MUL(v_k2_s, vp), MUL(v_k1_s, vq)); \
+            vlp = LOADU(buf_b); \
+            vlq = LOADU(buf_c); \
+        } \
+        const VEC vnegA = MUL(LOADU(pph_sum + idx), vpq); \
+        const VEC vB = SUB(ADD(MUL(LOADU(py1_ph2 + idx), vq), MUL(LOADU(py2_ph1 + idx), vp)), vk_lin); \
+        const VEC vC0 = LOADU(pC0 + idx); \
+        const VEC vprod = MUL(vnegA, vC0); \
+        const VEC vprod_pos = BLEND(v_zero, vprod, LT(v_zero, vprod)); \
+        const MASK m_fast_d = ANDM(LT(ABSV(vB), v_1e140), LT(vprod, v_1e280)); \
+        VEC vdisc = SQRT(ADD(MUL(vB, vB), MUL(v_four, vprod_pos))); \
+        if (MTEST(m_fast_d) != (MALL)) { \
+            STOREU(buf_a, vB); STOREU(buf_b, vprod_pos); STOREU(buf_c, vdisc); \
+            const int mm = MTEST(m_fast_d); \
+            for (int j = 0; j < (W); ++j) { \
+                if (!((mm >> j) & 1)) buf_c[j] = std::hypot(buf_a[j], 2.0 * std::sqrt(buf_b[j])); \
+            } \
+            vdisc = LOADU(buf_c); \
+        } \
+        const MASK m_f1 = ANDM(GE(vB, v_zero), GT(vnegA, v_1e30)); \
+        const VEC vdmB = SUB(vdisc, vB); \
+        const VEC vden2 = BLEND(v_1e30, vdmB, LT(v_1e30, vdmB)); \
+        const VEC vc_num = BLEND(MUL(v_two, vC0), ADD(vB, vdisc), m_f1); \
+        const VEC vc_den = BLEND(vden2, MUL(v_two, vnegA), m_f1); \
+        const VEC vc_hat = DIV(vc_num, vc_den); \
+        const VEC vmu1_raw = MUL(vp, vc_hat); \
+        const VEC vmu2_raw = MUL(vq, vc_hat); \
+        const MASK mg1 = GT(vmu1_raw, v_1e12), mg2 = GT(vmu2_raw, v_1e12); \
+        const VEC vmu1 = BLEND(v_1e12, vmu1_raw, mg1); \
+        const VEC vmu2 = BLEND(v_1e12, vmu2_raw, mg2); \
+        const MASK m_common = ANDM(mg1, mg2); \
+        const MASK my1p = GT(vy1, v_zero), my2p = GT(vy2, v_zero); \
+        const int mc_bits = MTEST(m_common); \
+        const int my_bits = MTEST(ORM(my1p, my2p)); \
+        VEC vt1_1 = v_zero, vt1_2 = v_zero; \
+        if (my_bits != 0) { \
+            if (mc_bits != 0) { \
+                STOREU(buf_a, vc_hat); \
+                for (int j = 0; j < (W); ++j) { \
+                    buf_b[j] = (((mc_bits & my_bits) >> j) & 1) ? std::log(buf_a[j]) : 0.0; \
+                } \
+                const VEC vlc = LOADU(buf_b); \
+                const VEC vc_t1 = SUB(LOADU(py1_ly1 + idx), MUL(vy1, ADD(vlp, vlc))); \
+                const VEC vc_t2 = SUB(LOADU(py2_ly2 + idx), MUL(vy2, ADD(vlq, vlc))); \
+                vt1_1 = BLEND(v_zero, vc_t1, ANDM(m_common, my1p)); \
+                vt1_2 = BLEND(v_zero, vc_t2, ANDM(m_common, my2p)); \
+            } \
+            if (mc_bits != (MALL)) { \
+                STOREU(buf_a, vt1_1); STOREU(buf_b, vt1_2); \
+                STOREU(buf_c, vy1); STOREU(buf_d, vy2); \
+                STOREU(buf_e, vmu1); STOREU(buf_f, vmu2); \
+                for (int j = 0; j < (W); ++j) { \
+                    if (!((mc_bits >> j) & 1)) { \
+                        if (buf_c[j] > 0.0) buf_a[j] = buf_c[j] * std::log(buf_c[j] / buf_e[j]); \
+                        if (buf_d[j] > 0.0) buf_b[j] = buf_d[j] * std::log(buf_d[j] / buf_f[j]); \
+                    } \
+                } \
+                vt1_1 = LOADU(buf_a); vt1_2 = LOADU(buf_b); \
+            } \
+        } \
+        const VEC vu1 = MUL(SUB(vmu1, vy1), LOADU(pinv_yr1 + idx)); \
+        const MASK ml1 = LE(ABSV(vu1), v_0p08); \
+        VEC vl1p1 = MUL(vu1, SUB(v_one, MUL(vu1, SUB(v_half, MUL(vu1, SUB(v_c1_3, MUL(vu1, SUB(v_c1_4, MUL(vu1, SUB(v_c1_5, MUL(vu1, SUB(v_c1_6, MUL(vu1, SUB(v_c1_7, MUL(vu1, SUB(v_c1_8, MUL(vu1, v_c1_9))))))))))))))))); \
+        if (MTEST(ml1) != (MALL)) { \
+            STOREU(buf_a, vu1); STOREU(buf_b, vl1p1); \
+            const int mm = MTEST(ml1); \
+            for (int j = 0; j < (W); ++j) { if (!((mm >> j) & 1)) buf_b[j] = std::log1p(buf_a[j]); } \
+            vl1p1 = LOADU(buf_b); \
+        } \
+        const VEC vu2 = MUL(SUB(vmu2, vy2), LOADU(pinv_yr2 + idx)); \
+        const MASK ml2 = LE(ABSV(vu2), v_0p08); \
+        VEC vl1p2 = MUL(vu2, SUB(v_one, MUL(vu2, SUB(v_half, MUL(vu2, SUB(v_c1_3, MUL(vu2, SUB(v_c1_4, MUL(vu2, SUB(v_c1_5, MUL(vu2, SUB(v_c1_6, MUL(vu2, SUB(v_c1_7, MUL(vu2, SUB(v_c1_8, MUL(vu2, v_c1_9))))))))))))))))); \
+        if (MTEST(ml2) != (MALL)) { \
+            STOREU(buf_a, vu2); STOREU(buf_b, vl1p2); \
+            const int mm = MTEST(ml2); \
+            for (int j = 0; j < (W); ++j) { if (!((mm >> j) & 1)) buf_b[j] = std::log1p(buf_a[j]); } \
+            vl1p2 = LOADU(buf_b); \
+        } \
+        const VEC vdv1 = MUL(MUL(v_two, ADD(vt1_1, MUL(LOADU(py1_r1 + idx), vl1p1))), v_inv_k1); \
+        const VEC vdv2 = MUL(MUL(v_two, ADD(vt1_2, MUL(LOADU(py2_r2 + idx), vl1p2))), v_inv_k2); \
+        const VEC vz2 = ADD(BLEND(v_zero, vdv1, GT(vdv1, v_zero)), BLEND(v_zero, vdv2, GT(vdv2, v_zero))); \
+        const VEC vresid = SUB(MUL(vq, vy1), MUL(vp, vy2)); \
+        const VEC vz = MUL(BLEND(v_neg_one, v_one, GE(vresid, v_zero)), SQRT(vz2)); \
+        const VEC vhz2 = MUL(v_half, vz2); \
+        STOREU(buf_a, vhz2); \
+        for (int j = 0; j < (W); ++j) buf_b[j] = (buf_a[j] < 350.0) ? std::exp(-buf_a[j]) : 0.0; \
+        const VEC vexp_h0 = LOADU(buf_b); \
+        const VEC vnum0 = MUL(v_pi0_c, vexp_h0); \
+        const VEC vphi_z = MUL(v_inv_s2pi, vexp_h0); \
+        STOREU(buf_a, vz); \
+        for (int j = 0; j < (W); ++j) buf_b[j] = (buf_a[j] > 8.5) ? 1.0 : ((buf_a[j] < -8.5) ? 0.0 : norm_cdf(buf_a[j])); \
+        const VEC vPhi_z = LOADU(buf_b); \
+        const VEC vc2_t = MUL(SET1(-0.5), vz); \
+        const VEC vc3_t = MUL(SUB(vz2, v_one), v_c1_6); \
+        const VEC vc4_t = MUL(MUL(vz, SUB(v_three, vz2)), v_c1_24); \
+        const VEC vz4 = MUL(vz2, vz2); \
+        const VEC vc5_t = MUL(ADD(SUB(vz4, MUL(v_six, vz2)), v_three), v_c1_120); \
+        const VEC vc6_t = MUL(MUL(vz, SUB(SUB(MUL(v_ten, vz2), vz4), v_fifteen)), v_c1_720); \
+        VEC vdenom = vnum0; \
+        VEC vnp_arr[8], vnn_arr[8]; \
+        for (int kk = 0; kk < 8; ++kk) { \
+            const VEC ve_arg = MUL(vhz2, v_inv_vt[kk]); \
+            VEC vex; \
+            if (kk == 0) { \
+                vex = SQRT(vexp_h0); \
+            } else { \
+                const MASK me_sm = LE(ve_arg, v_0p12); \
+                vex = SUB(v_one, MUL(ve_arg, SUB(v_one, MUL(ve_arg, SUB(v_half, MUL(ve_arg, SUB(v_c1_6, MUL(ve_arg, SUB(v_c1_24, MUL(ve_arg, SUB(v_c1_120, MUL(ve_arg, SUB(v_c1_720, MUL(ve_arg, v_c1_5040)))))))))))))); \
+                if (MTEST(me_sm) != (MALL)) { \
+                    STOREU(buf_a, ve_arg); STOREU(buf_b, vex); \
+                    const int mm = MTEST(me_sm); \
+                    for (int j = 0; j < (W); ++j) { \
+                        if (!((mm >> j) & 1)) buf_b[j] = (buf_a[j] < 350.0) ? std::exp(-buf_a[j]) : 0.0; \
+                    } \
+                    vex = LOADU(buf_b); \
+                } \
+            } \
+            const VEC vzx = MUL(vz, v_sphi[kk]); \
+            const MASK m_hi = GT(vzx, v_8p5), m_lo = LT(vzx, v_neg8p5); \
+            VEC vcdf_p; \
+            if (kk < 2) { \
+                const MASK m_bnd = ORM(m_hi, m_lo); \
+                vcdf_p = BLEND(v_zero, v_one, m_hi); \
+                if (MTEST(m_bnd) != (MALL)) { \
+                    STOREU(buf_a, vzx); STOREU(buf_b, vcdf_p); \
+                    const int mm = MTEST(m_bnd); \
+                    for (int j = 0; j < (W); ++j) { if (!((mm >> j) & 1)) buf_b[j] = norm_cdf(buf_a[j]); } \
+                    vcdf_p = LOADU(buf_b); \
+                } \
+            } else { \
+                const VEC vh = MUL(vz, v_dm_sphi[kk]); \
+                const MASK m_hok = LE(ABSV(vh), v_0p055); \
+                const VEC vpoly = ADD(vPhi_z, MUL(MUL(vphi_z, vh), ADD(v_one, MUL(vh, ADD(vc2_t, MUL(vh, ADD(vc3_t, MUL(vh, ADD(vc4_t, MUL(vh, ADD(vc5_t, MUL(vh, vc6_t)))))))))))); \
+                const VEC vcl0 = BLEND(vpoly, v_zero, LT(vpoly, v_zero)); \
+                const VEC vcl1 = BLEND(vcl0, v_one, LT(v_one, vcl0)); \
+                vcdf_p = BLEND(BLEND(vcl1, v_zero, m_lo), v_one, m_hi); \
+                const MASK m_pass = ORM(ORM(m_hi, m_lo), m_hok); \
+                if (MTEST(m_pass) != (MALL)) { \
+                    STOREU(buf_a, vzx); STOREU(buf_b, vcdf_p); \
+                    const int mm = MTEST(m_pass); \
+                    for (int j = 0; j < (W); ++j) { if (!((mm >> j) & 1)) buf_b[j] = norm_cdf(buf_a[j]); } \
+                    vcdf_p = LOADU(buf_b); \
+                } \
+            } \
+            const VEC vcdf_n = SUB(v_one, vcdf_p); \
+            vnp_arr[kk] = MUL(MUL(v_pip[kk], vex), vcdf_p); \
+            vnn_arr[kk] = MUL(MUL(v_pin[kk], vex), vcdf_n); \
+            vdenom = ADD(vdenom, ADD(vnp_arr[kk], vnn_arr[kk])); \
+        } \
+        const VEC vden_s = BLEND(v_1e300, vdenom, LT(v_1e300, vdenom)); \
+        const VEC vinv_den = DIV(v_one, vden_s); \
+        const VEC vr0 = MUL(vnum0, vinv_den); \
+        STOREU(b_r0, vr0); \
+        for (int kk = 0; kk < 8; ++kk) { \
+            STOREU(b_np[kk], MUL(vnp_arr[kk], vinv_den)); \
+            STOREU(b_nn[kk], MUL(vnn_arr[kk], vinv_den)); \
+        } \
+        const VEC vd1_raw = ADD(v_k1_s, MUL(vph1, vmu1)); \
+        const VEC vd2_raw = ADD(v_k2_s, MUL(vph2, vmu2)); \
+        const VEC vinv_d1 = DIV(v_one, BLEND(v_1e12, vd1_raw, LT(v_1e12, vd1_raw))); \
+        const VEC vinv_d2 = DIV(v_one, BLEND(v_1e12, vd2_raw, LT(v_1e12, vd2_raw))); \
+        const VEC vw1 = MUL(vmu1, vinv_d1), vw2 = MUL(vmu2, vinv_d2); \
+        const VEC vwsum_raw = ADD(vw1, vw2); \
+        const VEC vinv_wsum = DIV(v_one, BLEND(v_1e15, vwsum_raw, LT(v_1e15, vwsum_raw))); \
+        const VEC vw_pair = MUL(MUL(vw1, vw2), vinv_wsum); \
+        const VEC vsc_d = MUL(SUB(MUL(vw2, MUL(SUB(vy1, vmu1), vinv_d1)), MUL(vw1, MUL(SUB(vy2, vmu2), vinv_d2))), vinv_wsum); \
+        STOREU(b_curv, MUL(vr0, vw_pair)); \
+        STOREU(b_grad, MUL(vr0, vsc_d)); \
+        for (int j = 0; j < (W); ++j) { \
+            sum_r0 += b_r0[j]; \
+            for (int kk = 0; kk < 8; ++kk) { sum_pos[kk] += b_np[kk][j]; sum_neg[kk] += b_nn[kk][j]; } \
+            curv += b_curv[j]; \
+            grad += b_grad[j]; \
+        } \
+    } \
+    return idx;
+
+#pragma GCC push_options
+#pragma GCC target("avx2")
+#pragma GCC optimize("fp-contract=off")
+static inline __m256d abs_pd4(__m256d x) {
+    return _mm256_andnot_pd(_mm256_set1_pd(-0.0), x);
+}
+static int64_t pairwise_em_packet4(
+    int64_t Ga, bool has_off, double k1_s, double k2_s, double inv_k1, double inv_k2, double log_L_ratio,
+    double p_base, double q_base, double pq_base, double k_lin_base, double log_p_base, double log_q_base,
+    double pi0_c, double inv_sqrt_2pi,
+    const double* inv_vt, const double* sphi, const double* dm_sphi,
+    const double* pi_pos_cb, const double* pi_neg_cb,
+    const PairState& in,
+    const double* __restrict__ py1, const double* __restrict__ py2,
+    const double* __restrict__ pph1, const double* __restrict__ pph2,
+    const double* __restrict__ py1_r1, const double* __restrict__ py2_r2,
+    const double* __restrict__ pC0, const double* __restrict__ pph_sum,
+    const double* __restrict__ py1_ph2, const double* __restrict__ py2_ph1,
+    const double* __restrict__ py1_ly1, const double* __restrict__ py2_ly2,
+    const double* __restrict__ pinv_yr1, const double* __restrict__ pinv_yr2,
+    const double* __restrict__ podiff,
+    double& sum_r0, double* sum_pos, double* sum_neg, double& curv, double& grad
+) {
+    ISOCLINE_DEFINE_PAIRWISE_PACKET_BODY(
+        4, __m256d, __m256d,
+        _mm256_loadu_pd, _mm256_storeu_pd, _mm256_set1_pd,
+        _mm256_add_pd, _mm256_sub_pd, _mm256_mul_pd, _mm256_div_pd, _mm256_sqrt_pd,
+        [](auto a, auto b){ return _mm256_cmp_pd(a, b, _CMP_LT_OQ); },
+        [](auto a, auto b){ return _mm256_cmp_pd(a, b, _CMP_LE_OQ); },
+        [](auto a, auto b){ return _mm256_cmp_pd(a, b, _CMP_GE_OQ); },
+        [](auto a, auto b){ return _mm256_cmp_pd(a, b, _CMP_GT_OQ); },
+        _mm256_and_pd, _mm256_and_pd, _mm256_or_pd, _mm256_blendv_pd, _mm256_movemask_pd, 0xF,
+        abs_pd4, _mm256_setzero_pd
+    )
+}
+#pragma GCC pop_options
+
+#pragma GCC push_options
+#pragma GCC target("avx512f,avx512dq")
+#pragma GCC optimize("fp-contract=off")
+static inline __m512d abs_pd8(__m512d x) {
+    return _mm512_andnot_pd(_mm512_set1_pd(-0.0), x);
+}
+static int64_t pairwise_em_packet8(
+    int64_t Ga, bool has_off, double k1_s, double k2_s, double inv_k1, double inv_k2, double log_L_ratio,
+    double p_base, double q_base, double pq_base, double k_lin_base, double log_p_base, double log_q_base,
+    double pi0_c, double inv_sqrt_2pi,
+    const double* inv_vt, const double* sphi, const double* dm_sphi,
+    const double* pi_pos_cb, const double* pi_neg_cb,
+    const PairState& in,
+    const double* __restrict__ py1, const double* __restrict__ py2,
+    const double* __restrict__ pph1, const double* __restrict__ pph2,
+    const double* __restrict__ py1_r1, const double* __restrict__ py2_r2,
+    const double* __restrict__ pC0, const double* __restrict__ pph_sum,
+    const double* __restrict__ py1_ph2, const double* __restrict__ py2_ph1,
+    const double* __restrict__ py1_ly1, const double* __restrict__ py2_ly2,
+    const double* __restrict__ pinv_yr1, const double* __restrict__ pinv_yr2,
+    const double* __restrict__ podiff,
+    double& sum_r0, double* sum_pos, double* sum_neg, double& curv, double& grad
+) {
+    ISOCLINE_DEFINE_PAIRWISE_PACKET_BODY(
+        8, __m512d, __mmask8,
+        _mm512_loadu_pd, _mm512_storeu_pd, _mm512_set1_pd,
+        _mm512_add_pd, _mm512_sub_pd, _mm512_mul_pd, _mm512_div_pd, _mm512_sqrt_pd,
+        [](auto a, auto b){ return _mm512_cmp_pd_mask(a, b, _CMP_LT_OQ); },
+        [](auto a, auto b){ return _mm512_cmp_pd_mask(a, b, _CMP_LE_OQ); },
+        [](auto a, auto b){ return _mm512_cmp_pd_mask(a, b, _CMP_GE_OQ); },
+        [](auto a, auto b){ return _mm512_cmp_pd_mask(a, b, _CMP_GT_OQ); },
+        [](auto a, auto b){ return (__mmask8)(a & b); },
+        [](auto a, auto b){ return (__mmask8)(a & b); },
+        [](auto a, auto b){ return (__mmask8)(a | b); },
+        [](auto f_v, auto t_v, __mmask8 m){ return _mm512_mask_blend_pd(m, f_v, t_v); },
+        [](__mmask8 m){ return (int)m; }, 0xFF,
+        abs_pd8, _mm512_setzero_pd
+    )
+}
+#pragma GCC pop_options
+#undef ISOCLINE_DEFINE_PAIRWISE_PACKET_BODY
+
+using PairwisePacketFn = int64_t (*)(
+    int64_t, bool, double, double, double, double, double,
+    double, double, double, double, double, double,
+    double, double,
+    const double*, const double*, const double*,
+    const double*, const double*,
+    const PairState&,
+    const double*, const double*, const double*, const double*,
+    const double*, const double*, const double*, const double*,
+    const double*, const double*, const double*, const double*,
+    const double*, const double*, const double*,
+    double&, double*, double*, double&, double&
+);
+
+static inline PairwisePacketFn select_pairwise_packet_kernel() {
+    static const PairwisePacketFn fn = []() -> PairwisePacketFn {
+        __builtin_cpu_init();
+#ifdef ISOCLINE_PACKET_MAX_WIDTH
+        const int max_w = ISOCLINE_PACKET_MAX_WIDTH;
+#else
+        const int max_w = 8;
+#endif
+        if (max_w >= 8 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq")) {
+            return &pairwise_em_packet8;
+        }
+        if (max_w >= 4 && __builtin_cpu_supports("avx2")) {
+            return &pairwise_em_packet4;
+        }
+        return nullptr;
+    }();
+    return fn;
+}
+#endif
+
+inline void pairwise_em_newton_step_fast(
+    int64_t Ga, const PairGenePrecomp& pg, bool has_off,
+    double k1_s, double k2_s, double inv_k1, double inv_k2, double log_L_ratio,
     const PairState& in, PairState& out
 ) {
-    static const double slab_vars[8] = {1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0};
-    static const double inv_sqrt_2pi = 0.39894228040143267794;
-    double p_base = expit_clamped(log_L_ratio + in.delta);
+    // Compile-time exact constants for slab_vars = {1, 4, 16, 64, 256, 1024, 4096, 16384}
+    static constexpr double inv_sqrt_2pi = 0.39894228040143267794;
+    static constexpr double inv_vt[8] = {
+        1.0 / 2.0, 1.0 / 5.0, 1.0 / 17.0, 1.0 / 65.0,
+        1.0 / 257.0, 1.0 / 1025.0, 1.0 / 4097.0, 1.0 / 16385.0
+    };
+    static const double coef_base[8] = {
+        2.0 * inv_sqrt_2pi / std::sqrt(2.0),
+        2.0 * inv_sqrt_2pi / std::sqrt(5.0),
+        2.0 * inv_sqrt_2pi / std::sqrt(17.0),
+        2.0 * inv_sqrt_2pi / std::sqrt(65.0),
+        2.0 * inv_sqrt_2pi / std::sqrt(257.0),
+        2.0 * inv_sqrt_2pi / std::sqrt(1025.0),
+        2.0 * inv_sqrt_2pi / std::sqrt(4097.0),
+        2.0 * inv_sqrt_2pi / std::sqrt(16385.0),
+    };
+    static const double sphi[8] = {
+        std::sqrt(1.0 / 2.0),
+        std::sqrt(4.0 / 5.0),
+        std::sqrt(16.0 / 17.0),
+        std::sqrt(64.0 / 65.0),
+        std::sqrt(256.0 / 257.0),
+        std::sqrt(1024.0 / 1025.0),
+        std::sqrt(4096.0 / 4097.0),
+        std::sqrt(16384.0 / 16385.0),
+    };
+
+    static const double dm_sphi[8] = {
+        sphi[0] - 1.0, sphi[1] - 1.0, sphi[2] - 1.0, sphi[3] - 1.0,
+        sphi[4] - 1.0, sphi[5] - 1.0, sphi[6] - 1.0, sphi[7] - 1.0,
+    };
+    const double p_base = expit_clamped(log_L_ratio + in.delta);
+    const double q_base = 1.0 - p_base;
+    const double pq_base = p_base * q_base;
+    const double k_lin_base = k2_s * p_base + k1_s * q_base;
+    const double log_p_base = std::log(std::max(p_base, 1e-300));
+    const double log_q_base = std::log(std::max(q_base, 1e-300));
+
+    const double* __restrict__ py1 = pg.y1.data();
+    const double* __restrict__ py2 = pg.y2.data();
+    const double* __restrict__ pph1 = pg.ph1.data();
+    const double* __restrict__ pph2 = pg.ph2.data();
+    const double* __restrict__ py1_r1 = pg.y1_r1.data();
+    const double* __restrict__ py2_r2 = pg.y2_r2.data();
+    const double* __restrict__ pC0 = pg.C0.data();
+    const double* __restrict__ pph_sum = pg.ph_sum.data();
+    const double* __restrict__ py1_ph2 = pg.y1_ph2.data();
+    const double* __restrict__ py2_ph1 = pg.y2_ph1.data();
+    const double* __restrict__ py1_ly1 = pg.y1_ly1.data();
+    const double* __restrict__ py2_ly2 = pg.y2_ly2.data();
+    const double* __restrict__ pinv_yr1 = pg.inv_yr1.data();
+    const double* __restrict__ pinv_yr2 = pg.inv_yr2.data();
+    const double* __restrict__ podiff = has_off ? pg.odiff.data() : nullptr;
+
     double sum_r0 = 0.0, grad = 0.0, curv = 0.0;
     double sum_pos[8] = {0}, sum_neg[8] = {0};
+    const double pi0_c = in.pi0 * inv_sqrt_2pi;
+    const double pi_pos_cb[8] = {
+        in.pi_pos[0] * coef_base[0], in.pi_pos[1] * coef_base[1],
+        in.pi_pos[2] * coef_base[2], in.pi_pos[3] * coef_base[3],
+        in.pi_pos[4] * coef_base[4], in.pi_pos[5] * coef_base[5],
+        in.pi_pos[6] * coef_base[6], in.pi_pos[7] * coef_base[7],
+    };
+    const double pi_neg_cb[8] = {
+        in.pi_neg[0] * coef_base[0], in.pi_neg[1] * coef_base[1],
+        in.pi_neg[2] * coef_base[2], in.pi_neg[3] * coef_base[3],
+        in.pi_neg[4] * coef_base[4], in.pi_neg[5] * coef_base[5],
+        in.pi_neg[6] * coef_base[6], in.pi_neg[7] * coef_base[7],
+    };
 
-    for (int64_t idx = 0; idx < Ga; ++idx) {
-        int64_t g = act_idx[idx];
-        double y1 = c1[g], y2 = c2[g];
-        double ph1 = std::max(p1[g], 1e-6), ph2 = std::max(p2[g], 1e-6);
-        double k1_s = std::max(k1, 1e-12), k2_s = std::max(k2, 1e-12);
-        double p = (o1 && o2) ? expit_clamped(log_L_ratio + (o1[g] - o2[g]) + in.delta) : p_base;
-        double q = 1.0 - p;
-        // Exact closed-form quadratic NB profile MLE for nuisance gene abundance c = exp(alpha_g)
-        double A = -(ph1 + ph2) * p * q;
-        double B = (ph2 * y1 * q + ph1 * y2 * p) - (k2_s * p + k1_s * q);
-        double C0 = k2_s * y1 + k1_s * y2;
-        double disc = std::hypot(B, 2.0 * std::sqrt(std::max((-A) * C0, 0.0)));
-        double c_hat = (B >= 0.0 && (-A) > 1e-30)
-            ? ((B + disc) / (-2.0 * A))
+    int64_t idx = 0;
+#if ISOCLINE_PAIRWISE_SIMD_DISPATCH
+    if (const PairwisePacketFn pkt = select_pairwise_packet_kernel()) {
+        idx = pkt(
+            Ga, has_off, k1_s, k2_s, inv_k1, inv_k2, log_L_ratio,
+            p_base, q_base, pq_base, k_lin_base, log_p_base, log_q_base,
+            pi0_c, inv_sqrt_2pi,
+            inv_vt, sphi, dm_sphi, pi_pos_cb, pi_neg_cb, in,
+            py1, py2, pph1, pph2, py1_r1, py2_r2, pC0, pph_sum,
+            py1_ph2, py2_ph1, py1_ly1, py2_ly2, pinv_yr1, pinv_yr2, podiff,
+            sum_r0, sum_pos, sum_neg, curv, grad
+        );
+    }
+#endif
+    for (; idx < Ga; ++idx) {
+        const double y1 = py1[idx], y2 = py2[idx];
+        const double ph1 = pph1[idx], ph2 = pph2[idx];
+        double p = p_base, q = q_base, pq = pq_base, k_lin = k_lin_base;
+        double lp_val = log_p_base, lq_val = log_q_base;
+        if (has_off) {
+            p = expit_clamped(log_L_ratio + in.delta + podiff[idx]);
+            q = 1.0 - p;
+            pq = p * q;
+            k_lin = k2_s * p + k1_s * q;
+            lp_val = std::log(std::max(p, 1e-300));
+            lq_val = std::log(std::max(q, 1e-300));
+        }
+
+        const double negA = pph_sum[idx] * pq;
+        const double B = (py1_ph2[idx] * q + py2_ph1[idx] * p) - k_lin;
+        const double C0 = pC0[idx];
+        const double prod = negA * C0;
+        double disc;
+        if (std::abs(B) < 1e140 && prod < 1e280) {
+            disc = std::sqrt(B * B + 4.0 * std::max(prod, 0.0));
+        } else {
+            disc = std::hypot(B, 2.0 * std::sqrt(std::max(prod, 0.0)));
+        }
+        const double c_hat = (B >= 0.0 && negA > 1e-30)
+            ? ((B + disc) / (2.0 * negA))
             : ((2.0 * C0) / std::max(disc - B, 1e-30));
-        double mu1 = std::max(p * c_hat, 1e-12);
-        double mu2 = std::max(q * c_hat, 1e-12);
-        double dev_pair = nb_unit_dev(y1, mu1, k1_s, ph1) + nb_unit_dev(y2, mu2, k2_s, ph2);
-        double resid = q * y1 - p * y2;
-        double z = (resid >= 0.0 ? 1.0 : -1.0) * std::sqrt(std::max(dev_pair, 0.0));
-        double z2 = z * z;
 
-        double num0 = in.pi0 * inv_sqrt_2pi * std::exp(-0.5 * std::min(z2, 700.0));
+        const double mu1_raw = p * c_hat;
+        const double mu2_raw = q * c_hat;
+        const double mu1 = (mu1_raw > 1e-12) ? mu1_raw : 1e-12;
+        const double mu2 = (mu2_raw > 1e-12) ? mu2_raw : 1e-12;
+
+        double t1_1 = 0.0, t1_2 = 0.0;
+        if (mu1_raw > 1e-12 && mu2_raw > 1e-12) {
+            if (y1 > 0.0 || y2 > 0.0) {
+                const double lc = std::log(c_hat);
+                if (y1 > 0.0) t1_1 = py1_ly1[idx] - y1 * (lp_val + lc);
+                if (y2 > 0.0) t1_2 = py2_ly2[idx] - y2 * (lq_val + lc);
+            }
+        } else {
+            if (y1 > 0.0) t1_1 = y1 * std::log(y1 / mu1);
+            if (y2 > 0.0) t1_2 = y2 * std::log(y2 / mu2);
+        }
+        const double u1 = (mu1 - y1) * pinv_yr1[idx];
+        const double l1p1 = (std::abs(u1) <= 0.08)
+            ? (u1 * (1.0 - u1 * (0.5 - u1 * (1.0/3.0 - u1 * (0.25 - u1 * (0.2 - u1 * (1.0/6.0 - u1 * (1.0/7.0 - u1 * (0.125 - u1 * (1.0/9.0))))))))))
+            : std::log1p(u1);
+        const double u2 = (mu2 - y2) * pinv_yr2[idx];
+        const double l1p2 = (std::abs(u2) <= 0.08)
+            ? (u2 * (1.0 - u2 * (0.5 - u2 * (1.0/3.0 - u2 * (0.25 - u2 * (0.2 - u2 * (1.0/6.0 - u2 * (1.0/7.0 - u2 * (0.125 - u2 * (1.0/9.0))))))))))
+            : std::log1p(u2);
+        const double dv1_raw = 2.0 * (t1_1 + py1_r1[idx] * l1p1) * inv_k1;
+        const double dv2_raw = 2.0 * (t1_2 + py2_r2[idx] * l1p2) * inv_k2;
+        const double dev_pair = (dv1_raw > 0.0 ? dv1_raw : 0.0) + (dv2_raw > 0.0 ? dv2_raw : 0.0);
+        const double resid = q * y1 - p * y2;
+        const double z = (resid >= 0.0 ? 1.0 : -1.0) * std::sqrt(dev_pair);
+        const double z2 = dev_pair;
+        const double half_z2 = 0.5 * z2;
+
+        const double exp_h0 = (half_z2 < 350.0) ? std::exp(-half_z2) : 0.0;
+        const double num0 = pi0_c * exp_h0;
+        const double phi_z = inv_sqrt_2pi * exp_h0;
+        const double Phi_z = (z > 8.5) ? 1.0 : ((z < -8.5) ? 0.0 : norm_cdf(z));
+        const double c2_t = -0.5 * z;
+        const double c3_t = (z2 - 1.0) * (1.0 / 6.0);
+        const double c4_t = z * (3.0 - z2) * (1.0 / 24.0);
+        const double c5_t = (z2 * z2 - 6.0 * z2 + 3.0) * (1.0 / 120.0);
+
         double np_v[8], nn_v[8];
         double denom = num0;
+        const double c6_t = z * (-z2 * z2 + 10.0 * z2 - 15.0) * (1.0 / 720.0);
         for (int kk = 0; kk < 8; ++kk) {
-            double vt = 1.0 + slab_vars[kk];
-            double sdt = std::sqrt(vt);
-            double sphi = std::sqrt(slab_vars[kk] / vt);
-            double base = 2.0 * inv_sqrt_2pi / sdt * std::exp(-0.5 * std::min(z2 / vt, 700.0));
-            np_v[kk] = in.pi_pos[kk] * base * norm_cdf(z * sphi);
-            nn_v[kk] = in.pi_neg[kk] * base * norm_cdf(-z * sphi);
+            const double e_arg = half_z2 * inv_vt[kk];
+            double ex;
+            if (kk == 0) {
+                ex = std::sqrt(exp_h0);
+            } else if (e_arg <= 0.12) {
+                ex = 1.0 - e_arg * (1.0 - e_arg * (0.5 - e_arg * (1.0 / 6.0 - e_arg * (1.0 / 24.0
+                    - e_arg * (1.0 / 120.0 - e_arg * (1.0 / 720.0 - e_arg * (1.0 / 5040.0)))))));
+            } else {
+                ex = (e_arg < 350.0) ? std::exp(-e_arg) : 0.0;
+            }
+            const double zx = z * sphi[kk];
+            double cdf_p;
+            if (zx > 8.5) cdf_p = 1.0;
+            else if (zx < -8.5) cdf_p = 0.0;
+            else if (kk < 2) cdf_p = norm_cdf(zx);
+            else {
+                const double h = z * dm_sphi[kk];
+                if (std::abs(h) <= 0.055) {
+                    cdf_p = std::clamp(Phi_z + phi_z * h * (1.0 + h * (c2_t + h * (c3_t + h * (c4_t + h * (c5_t + h * c6_t))))), 0.0, 1.0);
+                } else {
+                    cdf_p = norm_cdf(zx);
+                }
+            }
+            const double cdf_n = 1.0 - cdf_p;
+            np_v[kk] = pi_pos_cb[kk] * ex * cdf_p;
+            nn_v[kk] = pi_neg_cb[kk] * ex * cdf_n;
             denom += np_v[kk] + nn_v[kk];
         }
-        denom = std::max(denom, 1e-300);
-        double r0 = num0 / denom;
+        const double inv_den = 1.0 / std::max(denom, 1e-300);
+        const double r0 = num0 * inv_den;
         sum_r0 += r0;
         for (int kk = 0; kk < 8; ++kk) {
-            sum_pos[kk] += np_v[kk] / denom;
-            sum_neg[kk] += nn_v[kk] / denom;
+            sum_pos[kk] += np_v[kk] * inv_den;
+            sum_neg[kk] += nn_v[kk] * inv_den;
         }
 
-        double d1 = std::max(k1_s + ph1 * mu1, 1e-12);
-        double d2 = std::max(k2_s + ph2 * mu2, 1e-12);
-        double w1 = mu1 / d1;
-        double w2 = mu2 / d2;
-        double w_sum = std::max(w1 + w2, 1e-15);
-        double w_pair = (w1 * w2) / w_sum;
-        double sc_delta = (w2 * ((y1 - mu1) / d1) - w1 * ((y2 - mu2) / d2)) / w_sum;
+        const double inv_d1 = 1.0 / std::max(k1_s + ph1 * mu1, 1e-12);
+        const double inv_d2 = 1.0 / std::max(k2_s + ph2 * mu2, 1e-12);
+        const double w1 = mu1 * inv_d1;
+        const double w2 = mu2 * inv_d2;
+        const double inv_wsum = 1.0 / std::max(w1 + w2, 1e-15);
+        const double w_pair = (w1 * w2) * inv_wsum;
+        const double sc_delta = (w2 * ((y1 - mu1) * inv_d1) - w1 * ((y2 - mu2) * inv_d2)) * inv_wsum;
         curv += r0 * w_pair;
         grad += r0 * sc_delta;
     }
 
-    out.pi0 = std::clamp(sum_r0 / (double)Ga, 0.05, 0.999);
+    const double inv_Ga = 1.0 / (double)Ga;
+    out.pi0 = std::clamp(sum_r0 * inv_Ga, 0.05, 0.999);
     double tot_p = out.pi0;
     for (int kk = 0; kk < 8; ++kk) {
-        out.pi_pos[kk] = std::max(sum_pos[kk] / (double)Ga, 1e-5);
-        out.pi_neg[kk] = std::max(sum_neg[kk] / (double)Ga, 1e-5);
+        out.pi_pos[kk] = std::max(sum_pos[kk] * inv_Ga, 1e-5);
+        out.pi_neg[kk] = std::max(sum_neg[kk] * inv_Ga, 1e-5);
         tot_p += out.pi_pos[kk] + out.pi_neg[kk];
     }
-    out.pi0 /= tot_p;
-    for (int kk = 0; kk < 8; ++kk) { out.pi_pos[kk] /= tot_p; out.pi_neg[kk] /= tot_p; }
-    double step = (curv > 1e-12) ? std::clamp(grad / curv, -1.0, 1.0) : 0.0;
+    const double inv_tot = 1.0 / tot_p;
+    out.pi0 *= inv_tot;
+    for (int kk = 0; kk < 8; ++kk) { out.pi_pos[kk] *= inv_tot; out.pi_neg[kk] *= inv_tot; }
+    const double step = (curv > 1e-12) ? std::clamp(grad / curv, -1.0, 1.0) : 0.0;
     out.delta = in.delta + step;
     out.curv = std::max(curv, 0.0);
 }
@@ -492,7 +1016,8 @@ void accumulate_psi_chunk_impl(
     const TData* data, const TIdx* indices, const int64_t* indptr,
     const int32_t* donor, const int32_t* stratum, const double* ell_chunk,
     const double* C_in, const double* L_in, const double* S2_in, const int64_t* cnt_in,
-    double* num_psi_out // (K, G) — adds sum_{c in (k,d)} (Y_cg^2 - 2 * lam_kdg * Y_cg * ell_c)
+    double* num_psi_out, // (K, G) — adds sum_{c in (k,d)} (Y_cg^2 - 2 * lam_kdg * Y_cg * ell_c)
+    int64_t* occ_out     // optional (K, G) — counts positive entries in valid multi-cell (k, d)
 ) {
     // Accumulate exact Q - 2*lam*CYe directly into (K, G) WITHOUT ever allocating (K, D, G) Q or CYe!
     int64_t KD = (int64_t)K * (int64_t)D;
@@ -512,30 +1037,50 @@ void accumulate_psi_chunk_impl(
         }
     }
 
-    // Parallel over strata k (so num_psi_out[k, :] has zero write races!)
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int k = 0; k < K; ++k) {
-        double* npsi_k = num_psi_out + (size_t)k * (size_t)G;
-        for (int d = 0; d < D; ++d) {
-            int64_t b = (int64_t)k * (int64_t)D + (int64_t)d;
-            int64_t cs = b_ptr[(size_t)b], ce = b_ptr[(size_t)b + 1];
-            if (cs == ce) continue;
-            double Ld = L_in[b];
-            double S2d = S2_in[b];
-            double rd = (Ld > 0.0) ? (S2d / std::max(Ld * Ld, 1e-30)) : 1.0;
-            if (Ld <= 0.0 || rd >= 0.999 || cnt_in[b] < 2) continue;
-            double inv_L = 1.0 / Ld;
-            const double* c_ptr = C_in + (size_t)b * (size_t)G;
-            for (int64_t ii = cs; ii < ce; ++ii) {
-                int64_t c = b_cells[(size_t)ii];
-                double ec = ell_chunk[c];
-                int64_t start = indptr[c], end = indptr[c + 1];
-                for (int64_t pos = start; pos < end; ++pos) {
-                    int64_t g = (int64_t)indices[pos];
-                    if (g >= 0 && g < G) {
-                        double v = (double)data[pos];
-                        double lam = c_ptr[g] * inv_L;
-                        npsi_k[g] += v * (v - 2.0 * lam * ec);
+    // Parallel over strata k (zero write races on num_psi_out[k, :] and occ_out[k, :]).
+    // Accumulate exact integer sums q_buf[g] = sum(v^2) and cye_buf[g] = sum(v * ec) per (k, d)
+    // in thread-local O(G) scratch, then combine q_buf[g] - 2*(C[k,d,g]/L[k,d])*cye_buf[g] once
+    // per donor: gives bit-exact cell-order permutation invariance AND eliminates c_ptr[g] lookups
+    // from the inner nonzero loop!
+    #pragma omp parallel
+    {
+        std::vector<double> q_buf((size_t)G, 0.0);
+        std::vector<double> cye_buf((size_t)G, 0.0);
+        #pragma omp for schedule(dynamic, 1)
+        for (int k = 0; k < K; ++k) {
+            double* npsi_k = num_psi_out + (size_t)k * (size_t)G;
+            int64_t* occ_k = occ_out ? (occ_out + (size_t)k * (size_t)G) : nullptr;
+            for (int d = 0; d < D; ++d) {
+                int64_t b = (int64_t)k * (int64_t)D + (int64_t)d;
+                int64_t cs = b_ptr[(size_t)b], ce = b_ptr[(size_t)b + 1];
+                if (cs == ce) continue;
+                double Ld = L_in[b];
+                double S2d = S2_in[b];
+                double rd = (Ld > 0.0) ? (S2d / std::max(Ld * Ld, 1e-30)) : 1.0;
+                if (Ld <= 0.0 || rd >= 0.999 || cnt_in[b] < 2) continue;
+                double inv_L = 1.0 / Ld;
+                const double* c_ptr = C_in + (size_t)b * (size_t)G;
+                std::fill(q_buf.begin(), q_buf.end(), 0.0);
+                std::fill(cye_buf.begin(), cye_buf.end(), 0.0);
+                for (int64_t ii = cs; ii < ce; ++ii) {
+                    int64_t c = b_cells[(size_t)ii];
+                    double ec = ell_chunk[c];
+                    int64_t start = indptr[c], end = indptr[c + 1];
+                    for (int64_t pos = start; pos < end; ++pos) {
+                        int64_t g = (int64_t)indices[pos];
+                        if (g >= 0 && g < G) {
+                            double v = (double)data[pos];
+                            q_buf[(size_t)g] += v * v;
+                            cye_buf[(size_t)g] += v * ec;
+                            if (occ_k && v > 0.0) occ_k[g] += 1;
+                        }
+                    }
+                }
+                for (int64_t g = 0; g < G; ++g) {
+                    double qv = q_buf[(size_t)g];
+                    double cyv = cye_buf[(size_t)g];
+                    if (qv != 0.0 || cyv != 0.0) {
+                        npsi_k[g] += qv - 2.0 * (c_ptr[g] * inv_L) * cyv;
                     }
                 }
             }
@@ -550,6 +1095,305 @@ void accumulate_psi_chunk_impl(
 #else
 #define ISOCLINE_API
 #endif
+
+// =========================================================================
+// Zero-copy float32/float64 CSR donor moments + scaled matvec + 64-block deterministic transpose
+// (All accumulators strictly IEEE-754 double; zero full-CSR float64 copies; 1/4/8-thread bit-identical!)
+// =========================================================================
+template <typename TData, typename TIdx>
+static inline void csr_donor_moments_impl(
+    int64_t n_rows, int64_t n_cols, int64_t D_act,
+    const int64_t* indptr, const TIdx* indices, const TData* data,
+    const int32_t* d_map_row,  // -1 if row excluded, else 0..D_act-1
+    const double* inv_L,
+    const double* w_row,
+    const double* wt_row,
+    double* mu_out,            // (D_act, n_cols) zero-initialized
+    double* sq_w_out,          // (D_act, n_cols) zero-initialized
+    double* sq_wt_out          // (D_act, n_cols) zero-initialized
+) {
+    // Fixed 64-block deterministic reduction -> thread-count invariant!
+    // Even better: parallelize across donors d in 0..D_act-1? When D_act is small (6..24),
+    // fixed 64 row-blocks is fast AND thread-invariant, or parallelize by donor when D_act >= 8!
+    // To bound temp RAM strictly <= ~20 MB even for huge D_act, parallelize over D_act donors directly
+    // (each donor owns disjoint rows of mu_out/sq_w_out/sq_wt_out -> ZERO temp buffer, 0.0 MB RAM, bit-exact across 1/4/8t!).
+    std::vector<std::vector<int64_t>> d_rows(static_cast<size_t>(D_act));
+    for (int64_t i = 0; i < n_rows; ++i) {
+        int32_t dm = d_map_row[i];
+        if (dm >= 0 && dm < D_act) d_rows[static_cast<size_t>(dm)].push_back(i);
+    }
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int64_t d = 0; d < D_act; ++d) {
+        double* mu_d = mu_out + d * n_cols;
+        double* sw_d = sq_w_out + d * n_cols;
+        double* swt_d = sq_wt_out + d * n_cols;
+        const auto& rows = d_rows[static_cast<size_t>(d)];
+        for (int64_t i : rows) {
+            const double inv = inv_L[i];
+            const double wi = w_row[i];
+            const double wti = wt_row[i];
+            const int64_t a = indptr[i], b = indptr[i + 1];
+            for (int64_t p = a; p < b; ++p) {
+                const int64_t j = static_cast<int64_t>(indices[p]);
+                const double v = static_cast<double>(data[p]) * inv;
+                const double v2 = v * v;
+                mu_d[j] += wi * v;
+                sw_d[j] += wi * v2;
+                swt_d[j] += wti * v2;
+            }
+        }
+    }
+}
+
+template <typename TData, typename TIdx>
+static inline void csr_scaled_ata_impl(
+    int64_t n_rows, int64_t n_cols,
+    const int64_t* indptr, const TIdx* indices, const TData* data,
+    const double* wt_sqrt_row, // sqrt(w+t)*inv_L if row_ok else 0.0
+    const double* m_vec,       // (n_cols,)
+    double* ata_out,           // (n_cols,)
+    double* work_buf           // optional pre-allocated (n_blk * n_cols) buffer to avoid repeated mmap page faults
+) {
+    // Computes ata = (D_w X)^T (D_w X m) directly from CSR without allocating any float64 or transpose CSR!
+    // Fixed 64 row-blocks summed in exact block order 0..63 -> 100% bit-identical across 1, 4, 8, 16 threads!
+    const int n_blk = (n_rows < 64) ? static_cast<int>(std::max<int64_t>(n_rows, 1)) : 64;
+    std::vector<double> local_buf;
+    double* buf_ptr = work_buf;
+    if (buf_ptr == nullptr) {
+        local_buf.assign(static_cast<size_t>(n_blk) * static_cast<size_t>(n_cols), 0.0);
+        buf_ptr = local_buf.data();
+    }
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < n_blk; ++b) {
+        const int64_t r0 = (n_rows * b) / n_blk;
+        const int64_t r1 = (n_rows * (b + 1)) / n_blk;
+        double* out = buf_ptr + static_cast<size_t>(b) * static_cast<size_t>(n_cols);
+        if (work_buf != nullptr) std::memset(out, 0, static_cast<size_t>(n_cols) * sizeof(double));
+        for (int64_t i = r0; i < r1; ++i) {
+            const double sw = wt_sqrt_row[i];
+            if (sw == 0.0) continue;
+            const int64_t a = indptr[i], e = indptr[i + 1];
+            double dot = 0.0;
+            for (int64_t p = a; p < e; ++p) {
+                dot += static_cast<double>(data[p]) * m_vec[static_cast<int64_t>(indices[p])];
+            }
+            const double coeff = (sw * sw) * dot;
+            if (coeff == 0.0) continue;
+            for (int64_t p = a; p < e; ++p) {
+                out[static_cast<int64_t>(indices[p])] += coeff * static_cast<double>(data[p]);
+            }
+        }
+    }
+    #pragma omp parallel for schedule(static)
+    for (int64_t j = 0; j < n_cols; ++j) {
+        double s = 0.0;
+        for (int b = 0; b < n_blk; ++b) {
+            s += buf_ptr[static_cast<size_t>(b) * static_cast<size_t>(n_cols) + static_cast<size_t>(j)];
+        }
+        ata_out[j] = s;
+    }
+}
+
+template <typename TData, typename TIdx>
+static inline void csr_scaled_proj_dense_impl(
+    int64_t n_rows, int64_t n_cols, int64_t r_dim,
+    const int64_t* indptr, const TIdx* indices, const TData* data,
+    const double* inv_L,
+    const double* V_sc,
+    const double* shift_mu,
+    double* Z_out
+) {
+    (void)n_cols;
+    #pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n_rows; ++i) {
+        double* zi = Z_out + static_cast<size_t>(i) * static_cast<size_t>(r_dim);
+        for (int64_t j = 0; j < r_dim; ++j) zi[j] = 0.0;
+        const int64_t a = indptr[i], e = indptr[i + 1];
+        for (int64_t p = a; p < e; ++p) {
+            const double val = static_cast<double>(data[p]);
+            const double* vj = V_sc + static_cast<size_t>(indices[p]) * static_cast<size_t>(r_dim);
+            for (int64_t j = 0; j < r_dim; ++j) zi[j] += val * vj[j];
+        }
+        const double inv = inv_L[i];
+        for (int64_t j = 0; j < r_dim; ++j) zi[j] = zi[j] * inv - shift_mu[j];
+    }
+}
+
+
+template <typename TData, typename TIdx>
+static inline void csr_scaled_ata_block_impl(
+    int64_t n_rows, int64_t n_cols, int64_t B,
+    const int64_t* indptr, const TIdx* indices, const TData* data,
+    const double* wt_sqrt_row, // (n_rows,)
+    const double* M_mat,       // (n_cols, B) row-major
+    double* ata_out,           // (n_cols, B) row-major
+    double* work_buf           // optional pre-allocated (n_blk * n_cols * B) buffer
+) {
+    // Multi-RHS batched (D_w X)^T (D_w X M) reading CSR once per B vectors!
+    // Fixed 16 row-blocks summed in exact order 0..15 -> 100% bit-identical across 1, 4, 8, 16 threads!
+    const int n_blk = (n_rows < 16) ? static_cast<int>(std::max<int64_t>(n_rows, 1)) : 16;
+    const size_t stride_blk = static_cast<size_t>(n_cols) * static_cast<size_t>(B);
+    std::vector<double> local_buf;
+    double* buf_ptr = work_buf;
+    if (buf_ptr == nullptr) {
+        local_buf.assign(static_cast<size_t>(n_blk) * stride_blk, 0.0);
+        buf_ptr = local_buf.data();
+    }
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < n_blk; ++b) {
+        const int64_t r0 = (n_rows * static_cast<int64_t>(b)) / n_blk;
+        const int64_t r1 = (n_rows * static_cast<int64_t>(b + 1)) / n_blk;
+        double* out = buf_ptr + static_cast<size_t>(b) * stride_blk;
+        if (work_buf != nullptr) std::memset(out, 0, stride_blk * sizeof(double));
+        std::vector<double> dot_buf(static_cast<size_t>(B), 0.0);
+        double* dot = dot_buf.data();
+        for (int64_t i = r0; i < r1; ++i) {
+            const double sw = wt_sqrt_row[i];
+            if (sw == 0.0) continue;
+            const int64_t a = indptr[i], e = indptr[i + 1];
+            if (a == e) continue;
+            for (int64_t c = 0; c < B; ++c) dot[c] = 0.0;
+            for (int64_t p = a; p < e; ++p) {
+                const double val = static_cast<double>(data[p]);
+                const double* mj = M_mat + static_cast<size_t>(indices[p]) * static_cast<size_t>(B);
+                for (int64_t c = 0; c < B; ++c) dot[c] += val * mj[c];
+            }
+            const double sw2 = sw * sw;
+            bool any_nz = false;
+            for (int64_t c = 0; c < B; ++c) {
+                dot[c] *= sw2;
+                if (dot[c] != 0.0) any_nz = true;
+            }
+            if (!any_nz) continue;
+            for (int64_t p = a; p < e; ++p) {
+                const double val = static_cast<double>(data[p]);
+                double* oj = out + static_cast<size_t>(indices[p]) * static_cast<size_t>(B);
+                for (int64_t c = 0; c < B; ++c) oj[c] += dot[c] * val;
+            }
+        }
+    }
+    #pragma omp parallel for schedule(static)
+    for (int64_t j = 0; j < n_cols; ++j) {
+        double* dst_j = ata_out + static_cast<size_t>(j) * static_cast<size_t>(B);
+        for (int64_t c = 0; c < B; ++c) dst_j[c] = 0.0;
+        for (int b = 0; b < n_blk; ++b) {
+            const double* src_j = buf_ptr + static_cast<size_t>(b) * stride_blk + static_cast<size_t>(j) * static_cast<size_t>(B);
+            for (int64_t c = 0; c < B; ++c) dst_j[c] += src_j[c];
+        }
+    }
+}
+
+
+template <typename TData, typename TIdx>
+static inline void csr_shot_var_batch_impl(
+    int64_t n_out, int64_t M,
+    const int64_t* indptr, const TIdx* indices, const TData* data,
+    const int64_t* idx_rows,   // nullable: if nullptr, row r = r (0..n_out-1)
+    const double* L_sub,       // (n_out,) already clamped >= 1.0
+    const double* A2_mat,      // (n_cols, M) row-major
+    double* out_mat            // (n_out, M) row-major
+) {
+    // Zero-copy OpenMP conditional Poisson shot-noise variance s2(r, m) = (X[row_r] @ A2[:, m]) / L_sub[r]^2.
+    // Strictly deterministic across 1/4/8 threads (independent rows, double accumulators, 0 slice copies!).
+    #pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < n_out; ++r) {
+        const int64_t row = (idx_rows != nullptr) ? idx_rows[r] : r;
+        double* dst = out_mat + static_cast<size_t>(r) * static_cast<size_t>(M);
+        for (int64_t m = 0; m < M; ++m) dst[m] = 0.0;
+        const int64_t a = indptr[row], e = indptr[row + 1];
+        for (int64_t p = a; p < e; ++p) {
+            const double val = static_cast<double>(data[p]);
+            const double* a2j = A2_mat + static_cast<size_t>(indices[p]) * static_cast<size_t>(M);
+            for (int64_t m = 0; m < M; ++m) dst[m] += val * a2j[m];
+        }
+        const double inv_L2 = 1.0 / (L_sub[r] * L_sub[r]);
+        for (int64_t m = 0; m < M; ++m) dst[m] *= inv_L2;
+    }
+}
+
+
+template <typename TData, typename TIdx>
+static inline void csr_forensic_amp_stats_impl(
+    int64_t n_rows, int64_t n_cols, int64_t D, int validate_counts, double tol_s,
+    const int64_t* indptr, const TIdx* indices, const TData* data,
+    const int32_t* donor_chunk,
+    double* g_s2_amp, int64_t* g_nnz_amp,
+    int64_t* d_ni_cnt, int64_t* d_ck_cnt, double* d_max_val,
+    double* max_val_out, double* min_pos_out
+) {
+    // Single-pass zero-copy OpenMP forensic + g_s2_amp + g_nnz_amp (0 Python loops, <3 MB temp RAM, deterministic 16-block reduction!)
+    const int n_blk = (n_rows < 16) ? static_cast<int>(std::max<int64_t>(n_rows, 1)) : 16;
+    std::vector<double> blk_s2(static_cast<size_t>(n_blk) * static_cast<size_t>(n_cols), 0.0);
+    std::vector<int64_t> blk_nnz(static_cast<size_t>(n_blk) * static_cast<size_t>(n_cols), 0);
+    std::vector<int64_t> blk_dni(static_cast<size_t>(n_blk) * static_cast<size_t>(D), 0);
+    std::vector<int64_t> blk_dck(static_cast<size_t>(n_blk) * static_cast<size_t>(D), 0);
+    std::vector<double> blk_dmax(static_cast<size_t>(n_blk) * static_cast<size_t>(D), 0.0);
+    std::vector<double> blk_maxv(static_cast<size_t>(n_blk), 0.0);
+    std::vector<double> blk_minp(static_cast<size_t>(n_blk), std::numeric_limits<double>::infinity());
+
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < n_blk; ++b) {
+        const int64_t r0 = (n_rows * static_cast<int64_t>(b)) / n_blk;
+        const int64_t r1 = (n_rows * static_cast<int64_t>(b + 1)) / n_blk;
+        double* s2_b = blk_s2.data() + static_cast<size_t>(b) * static_cast<size_t>(n_cols);
+        int64_t* nnz_b = blk_nnz.data() + static_cast<size_t>(b) * static_cast<size_t>(n_cols);
+        int64_t* dni_b = blk_dni.data() + static_cast<size_t>(b) * static_cast<size_t>(D);
+        int64_t* dck_b = blk_dck.data() + static_cast<size_t>(b) * static_cast<size_t>(D);
+        double* dmax_b = blk_dmax.data() + static_cast<size_t>(b) * static_cast<size_t>(D);
+        double mv = 0.0;
+        double mp = std::numeric_limits<double>::infinity();
+        for (int64_t i = r0; i < r1; ++i) {
+            const int64_t a = indptr[i], e = indptr[i + 1];
+            const int32_t d = donor_chunk[i];
+            const bool d_ok = (d >= 0 && d < D);
+            if (validate_counts && d_ok) dck_b[d] += (e - a);
+            for (int64_t p = a; p < e; ++p) {
+                const double v = static_cast<double>(data[p]);
+                const int64_t j = static_cast<int64_t>(indices[p]);
+                if (j >= 0 && j < n_cols) {
+                    s2_b[j] += v * v;
+                    if (v > 0.0) nnz_b[j] += 1;
+                }
+                if (validate_counts && std::isfinite(v)) {
+                    if (v > mv) mv = v;
+                    if (v > 0.0 && v < mp) mp = v;
+                    if (d_ok) {
+                        if (v > dmax_b[d]) dmax_b[d] = v;
+                        const double av = std::abs(v);
+                        if (std::abs(v - std::nearbyint(v)) > tol_s * (av > 1.0 ? av : 1.0)) {
+                            dni_b[d] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        blk_maxv[b] = mv;
+        blk_minp[b] = mp;
+    }
+
+    // Exact deterministic block order 0..n_blk-1 -> 100% bit-identical across 1/4/8 threads!
+    for (int b = 0; b < n_blk; ++b) {
+        const double* s2_b = blk_s2.data() + static_cast<size_t>(b) * static_cast<size_t>(n_cols);
+        const int64_t* nnz_b = blk_nnz.data() + static_cast<size_t>(b) * static_cast<size_t>(n_cols);
+        for (int64_t j = 0; j < n_cols; ++j) {
+            g_s2_amp[j] += s2_b[j];
+            g_nnz_amp[j] += nnz_b[j];
+        }
+        if (validate_counts) {
+            if (blk_maxv[b] > *max_val_out) *max_val_out = blk_maxv[b];
+            if (blk_minp[b] < *min_pos_out) *min_pos_out = blk_minp[b];
+            const int64_t* dni_b = blk_dni.data() + static_cast<size_t>(b) * static_cast<size_t>(D);
+            const int64_t* dck_b = blk_dck.data() + static_cast<size_t>(b) * static_cast<size_t>(D);
+            const double* dmax_b = blk_dmax.data() + static_cast<size_t>(b) * static_cast<size_t>(D);
+            for (int64_t d = 0; d < D; ++d) {
+                d_ni_cnt[d] += dni_b[d];
+                d_ck_cnt[d] += dck_b[d];
+                if (dmax_b[d] > d_max_val[d]) d_max_val[d] = dmax_b[d];
+            }
+        }
+    }
+}
+
 
 extern "C" {
 
@@ -1246,8 +2090,8 @@ ISOCLINE_API void pairwise_shifts_c(
     {
         std::vector<double> lr_buf;
         lr_buf.reserve((size_t)G);
-        std::vector<int64_t> act_idx;
-        act_idx.reserve((size_t)G);
+        PairGenePrecomp pg;
+        pg.reserve((size_t)G);
 
         #pragma omp for schedule(dynamic, 1)
         for (int64_t pi_idx = 0; pi_idx < n_pairs; ++pi_idx) {
@@ -1260,7 +2104,9 @@ ISOCLINE_API void pairwise_shifts_c(
                 curvs_out[pi_idx] = 0.0;
                 continue;
             }
-            act_idx.clear();
+            double k1_s = std::max(k1, 1e-12), k2_s = std::max(k2, 1e-12);
+            double inv_k1 = 1.0 / k1_s, inv_k2 = 1.0 / k2_s;
+            pg.clear();
             lr_buf.clear();
             const double* c1 = C + (size_t)d1 * (size_t)G;
             const double* c2 = C + (size_t)d2 * (size_t)G;
@@ -1268,17 +2114,33 @@ ISOCLINE_API void pairwise_shifts_c(
             const double* p2 = phi + (size_t)d2 * (size_t)G;
             const double* o1 = offset_dg ? (offset_dg + (size_t)d1 * (size_t)G) : nullptr;
             const double* o2 = offset_dg ? (offset_dg + (size_t)d2 * (size_t)G) : nullptr;
+            const bool has_off = (o1 != nullptr && o2 != nullptr);
             for (int64_t g = 0; g < G; ++g) {
                 double y1 = c1[g], y2 = c2[g];
                 if (y1 + y2 > 0.0) {
-                    act_idx.push_back(g);
+                    double ph1 = std::max(p1[g], 1e-6), ph2 = std::max(p2[g], 1e-6);
+                    double r1 = k1_s / ph1, r2 = k2_s / ph2;
+                    double yr1 = y1 + r1, yr2 = y2 + r2;
+                    pg.y1.push_back(y1); pg.y2.push_back(y2);
+                    pg.ph1.push_back(ph1); pg.ph2.push_back(ph2);
+                    pg.r1.push_back(r1); pg.r2.push_back(r2);
+                    pg.y1_r1.push_back(yr1); pg.y2_r2.push_back(yr2);
+                    pg.C0.push_back(k2_s * y1 + k1_s * y2);
+                    pg.ph_sum.push_back(ph1 + ph2);
+                    pg.y1_ph2.push_back(ph2 * y1);
+                    pg.y2_ph1.push_back(ph1 * y2);
+                    pg.y1_ly1.push_back(y1 > 0.0 ? y1 * std::log(y1) : 0.0);
+                    pg.y2_ly2.push_back(y2 > 0.0 ? y2 * std::log(y2) : 0.0);
+                    pg.inv_yr1.push_back(1.0 / yr1);
+                    pg.inv_yr2.push_back(1.0 / yr2);
+                    double od = has_off ? (o1[g] - o2[g]) : 0.0;
+                    if (has_off) pg.odiff.push_back(od);
                     if (y1 > 0.0 && y2 > 0.0) {
-                        double odiff = (o1 && o2) ? (o1[g] - o2[g]) : 0.0;
-                        lr_buf.push_back(std::log((y1 / L1) / (y2 / L2)) - odiff);
+                        lr_buf.push_back(std::log((y1 / L1) / (y2 / L2)) - od);
                     }
                 }
             }
-            int64_t Ga = (int64_t)act_idx.size();
+            int64_t Ga = (int64_t)pg.y1.size();
             if (Ga < 5) {
                 deltas_out[pi_idx] = 0.0;
                 curvs_out[pi_idx] = 0.0;
@@ -1321,9 +2183,9 @@ ISOCLINE_API void pairwise_shifts_c(
 
             // SQUAREM (Varadhan & Roland 2008) fixed-point acceleration: up to 20 cycles (= max 60 evals, typically converges in 3-5 cycles!)
             for (int cyc = 0; cyc < 20; ++cyc) {
-                pairwise_em_newton_step(Ga, act_idx.data(), c1, c2, p1, p2, o1, o2, k1, k2, log_L_ratio, s0, s1);
+                pairwise_em_newton_step_fast(Ga, pg, has_off, k1_s, k2_s, inv_k1, inv_k2, log_L_ratio, s0, s1);
                 if (std::abs(s1.delta - s0.delta) < 1e-10 && std::abs(s1.pi0 - s0.pi0) < 1e-8) { s0 = s1; break; }
-                pairwise_em_newton_step(Ga, act_idx.data(), c1, c2, p1, p2, o1, o2, k1, k2, log_L_ratio, s1, s2);
+                pairwise_em_newton_step_fast(Ga, pg, has_off, k1_s, k2_s, inv_k1, inv_k2, log_L_ratio, s1, s2);
                 if (std::abs(s2.delta - s1.delta) < 1e-10 && std::abs(s2.pi0 - s1.pi0) < 1e-8) { s0 = s2; break; }
 
                 // Steffensen / SQUAREM step length alpha = -||r|| / ||v|| clamped to [-10, -1]
@@ -1357,7 +2219,7 @@ ISOCLINE_API void pairwise_shifts_c(
                     s_acc.pi0 /= tot;
                     for (int kk = 0; kk < 8; ++kk) { s_acc.pi_pos[kk] /= tot; s_acc.pi_neg[kk] /= tot; }
                     // Stabilization step (guarantees convergence to exact EM+Newton fixed point!)
-                    pairwise_em_newton_step(Ga, act_idx.data(), c1, c2, p1, p2, o1, o2, k1, k2, log_L_ratio, s_acc, s_next);
+                    pairwise_em_newton_step_fast(Ga, pg, has_off, k1_s, k2_s, inv_k1, inv_k2, log_L_ratio, s_acc, s_next);
                     // Accept if finite and bounded; else fall back to s2
                     if (std::isfinite(s_next.delta) && std::abs(s_next.delta - s_acc.delta) <= std::abs(s2.delta - s1.delta) + 1e-12) {
                         s0 = s_next;
@@ -1413,11 +2275,11 @@ ISOCLINE_API void accumulate_psi_chunk_c(
     const void* data, const void* indices, const int64_t* indptr,
     const int32_t* donor, const int32_t* stratum, const double* ell_chunk,
     const double* C_in, const double* L_in, const double* S2_in, const int64_t* cnt_in,
-    double* num_psi_out
+    double* num_psi_out, int64_t* occ_out
 ) {
     #define DISPATCH_PSI(TD, TI) accumulate_psi_chunk_impl<TD, TI>( \
         n_chunk, K, D, G, (const TD*)data, (const TI*)indices, indptr, donor, stratum, ell_chunk, \
-        C_in, L_in, S2_in, cnt_in, num_psi_out)
+        C_in, L_in, S2_in, cnt_in, num_psi_out, occ_out)
     if (dtype_idx == 0) {
         if (dtype_data == 0) DISPATCH_PSI(double, int32_t);
         else if (dtype_data == 1) DISPATCH_PSI(float, int32_t);
@@ -1430,6 +2292,811 @@ ISOCLINE_API void accumulate_psi_chunk_c(
         else DISPATCH_PSI(int64_t, int64_t);
     }
     #undef DISPATCH_PSI
+}
+
+
+// =========================================================================
+// Deterministic OpenMP C++ kernels for v0.4.0 state_geometry (zero math change)
+// =========================================================================
+
+ISOCLINE_API void csr_matvec_c(
+    int64_t n_rows,
+    const int64_t* indptr,
+    const int32_t* indices,
+    const double* data,
+    const double* x,
+    double* y
+) {
+    // Strictly row-parallel: each output y[i] sums in exact ascending index order ->
+    // 100% bit-identical across 1, 4, 8, ... OpenMP threads!
+    #pragma omp parallel for schedule(dynamic, 256)
+    for (int64_t i = 0; i < n_rows; ++i) {
+        int64_t s = indptr[i];
+        int64_t e = indptr[i + 1];
+        double acc = 0.0;
+        for (int64_t p = s; p < e; ++p) {
+            acc += data[p] * x[indices[p]];
+        }
+        y[i] = acc;
+    }
+}
+
+static inline double canonical_odd_sign_c(int64_t n, const double* v) {
+    double mu = 0.0;
+    for (int64_t i = 0; i < n; ++i) mu += v[i];
+    mu /= (double)n;
+    const int degs[3] = {3, 5, 7};
+    for (int di = 0; di < 3; ++di) {
+        int deg = degs[di];
+        double m = 0.0, sc = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            double c = v[i] - mu;
+            double c2 = c * c;
+            double pw = (deg == 3) ? (c * c2) : ((deg == 5) ? (c * c2 * c2) : (c * c2 * c2 * c2));
+            m += pw;
+            sc += std::abs(pw);
+        }
+        if (sc < 1e-30) sc = 1e-30;
+        if (std::abs(m) > 1e-11 * sc) {
+            return (m < 0.0) ? -1.0 : 1.0;
+        }
+    }
+    return 1.0;
+}
+
+
+struct RadixScratch {
+    std::vector<uint64_t> ka, kb;
+    std::vector<int64_t> ia, ib;
+};
+
+static inline uint64_t double_to_radix_key(double val) {
+    // Normalize -0.0 to +0.0 so -0.0 and +0.0 share an identical key (exact std::stable_sort parity!)
+    if (val == 0.0) val = 0.0;
+    uint64_t u = 0;
+    std::memcpy(&u, &val, sizeof(uint64_t));
+    const uint64_t mask = (u & (uint64_t(1) << 63)) ? ~uint64_t(0) : (uint64_t(1) << 63);
+    return u ^ mask;
+}
+
+static inline void radix_argsort_f64_impl(
+    int64_t n,
+    const double* __restrict__ v,
+    std::vector<int64_t>& ord,
+    RadixScratch& sc
+) {
+    ord.resize((size_t)n);
+    if (n < 2048) {
+        for (int64_t i = 0; i < n; ++i) ord[i] = i;
+        std::stable_sort(ord.begin(), ord.end(), [v](int64_t a, int64_t b) {
+            return v[a] < v[b];
+        });
+        return;
+    }
+
+    // 6-pass LSD radix sort: 11+11+11+11+11+9 = 64 bits (fused single-pass 6-way histogram, zero UB!)
+    static constexpr int SHIFTS[6] = {0, 11, 22, 33, 44, 55};
+    static constexpr uint64_t MASKS[6] = {0x7FFu, 0x7FFu, 0x7FFu, 0x7FFu, 0x7FFu, 0x1FFu};
+    static constexpr int BINS[6] = {2048, 2048, 2048, 2048, 2048, 512};
+
+    uint64_t hist[6][2048];
+    std::memset(hist, 0, sizeof(hist));
+
+    sc.ka.resize((size_t)n);
+    sc.ia.resize((size_t)n);
+    uint64_t* __restrict__ ka = sc.ka.data();
+    int64_t* __restrict__ ia = sc.ia.data();
+
+    bool has_nan = false;
+    for (int64_t i = 0; i < n; ++i) {
+        const double vi = v[i];
+        if (std::isnan(vi)) {
+            has_nan = true;
+            break;
+        }
+        const uint64_t key = double_to_radix_key(vi);
+        ka[i] = key;
+        ia[i] = i;
+        hist[0][key & 0x7FFu]++;
+        hist[1][(key >> 11) & 0x7FFu]++;
+        hist[2][(key >> 22) & 0x7FFu]++;
+        hist[3][(key >> 33) & 0x7FFu]++;
+        hist[4][(key >> 44) & 0x7FFu]++;
+        hist[5][(key >> 55) & 0x1FFu]++;
+    }
+    if (has_nan) {
+        for (int64_t i = 0; i < n; ++i) ord[i] = i;
+        std::stable_sort(ord.begin(), ord.end(), [v](int64_t a, int64_t b) {
+            return v[a] < v[b];
+        });
+        return;
+    }
+
+    sc.kb.resize((size_t)n);
+    sc.ib.resize((size_t)n);
+    uint64_t* src_k = ka;
+    uint64_t* dst_k = sc.kb.data();
+    int64_t* src_i = ia;
+    int64_t* dst_i = sc.ib.data();
+
+    const uint64_t un = static_cast<uint64_t>(n);
+    for (int pass = 0; pass < 6; ++pass) {
+        const int nb = BINS[pass];
+        uint64_t* h = hist[pass];
+        // Skip pass in O(1) if all n keys fall into a single radix bucket!
+        bool skip = false;
+        for (int b = 0; b < nb; ++b) {
+            if (h[b] == un) { skip = true; break; }
+            if (h[b] > 0) break;
+        }
+        if (skip) continue;
+
+        uint64_t sum = 0;
+        for (int b = 0; b < nb; ++b) {
+            const uint64_t c = h[b];
+            h[b] = sum;
+            sum += c;
+        }
+        const int sh = SHIFTS[pass];
+        const uint64_t mk = MASKS[pass];
+        for (int64_t i = 0; i < n; ++i) {
+            const uint64_t k = src_k[i];
+            const uint64_t pos = h[(k >> sh) & mk]++;
+            dst_k[pos] = k;
+            dst_i[pos] = src_i[i];
+        }
+        std::swap(src_k, dst_k);
+        std::swap(src_i, dst_i);
+    }
+    std::memcpy(ord.data(), src_i, (size_t)n * sizeof(int64_t));
+}
+
+static inline bool best_cut_1d_impl(
+    int64_t n,
+    const double* v,
+    std::vector<int64_t>& ord,
+    std::vector<double>& obj,
+    RadixScratch& rsc,
+    int64_t& t_out,
+    double& val_out
+) {
+    if (n < 2) return false;
+    radix_argsort_f64_impl(n, v, ord, rsc);
+    if (v[ord[n - 1]] == v[ord[0]]) return false;
+    double mu = 0.0;
+    for (int64_t i = 0; i < n; ++i) mu += v[ord[i]];
+    mu /= (double)n;
+    double z2 = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        double z = v[ord[i]] - mu;
+        z2 += z * z;
+    }
+    if (z2 <= 0.0) return false;
+    obj.resize((size_t)(n - 1));
+    double s = 0.0;
+    double omax = -std::numeric_limits<double>::infinity();
+    double inv_n = 1.0 / (double)n;
+    for (int64_t k = 0; k < n - 1; ++k) {
+        s += (v[ord[k]] - mu);
+        if (v[ord[k]] == v[ord[k + 1]]) {
+            obj[k] = -std::numeric_limits<double>::infinity();
+        } else {
+            double t = (double)(k + 1);
+            double denom = t * ((double)n - t) * z2 * inv_n;
+            double sc = (s * s) / denom;
+            obj[k] = sc;
+            if (sc > omax) omax = sc;
+        }
+    }
+    if (!std::isfinite(omax)) return false;
+    double thr = omax * (1.0 - 1e-12);
+    int64_t best_k = -1;
+    double best_dist = std::numeric_limits<double>::infinity();
+    double half_n = 0.5 * (double)n;
+    for (int64_t k = 0; k < n - 1; ++k) {
+        if (obj[k] >= thr) {
+            double dist = std::abs((double)(k + 1) - half_n);
+            if (dist < best_dist) {
+                best_dist = dist;
+                best_k = k;
+            }
+        }
+    }
+    if (best_k < 0) return false;
+    t_out = best_k + 1;
+    val_out = obj[best_k];
+    return true;
+}
+
+static inline double donor_valley_evidence_impl(
+    int64_t n,
+    int64_t D_max,
+    const double* v,
+    const int64_t* d,
+    const std::vector<int64_t>& ord,
+    int64_t t,
+    double unimodal_denom,
+    int64_t& h_out
+) {
+    // Group ordered values per donor in O(n) — exact match to Python _donor_valley_evidence!
+    std::vector<int64_t> tot_cnt((size_t)D_max, 0);
+    std::vector<int64_t> left_cnt((size_t)D_max, 0);
+    for (int64_t i = 0; i < n; ++i) {
+        int64_t g = d[ord[i]];
+        tot_cnt[g]++;
+        if (i < t) left_cnt[g]++;
+    }
+    std::vector<int64_t> ptr((size_t)D_max, 0);
+    int64_t acc = 0;
+    for (int64_t g = 0; g < D_max; ++g) { ptr[g] = acc; acc += tot_cnt[g]; }
+    std::vector<double> vals((size_t)n);
+    std::vector<int64_t> cur = ptr;
+    for (int64_t i = 0; i < n; ++i) {
+        int64_t idx = ord[i];
+        int64_t g = d[idx];
+        vals[cur[g]++] = v[idx];
+    }
+
+    // Exact D-invariant Uniform-null centered & variance-standardized Z(h)^2 / 2 for h >= 2:
+    //   e_1mr(h) = (h - 1) / (4*h - 1)  [exact conservative <= E_U[1 - R^2] for all h >= 2]
+    //   mu_U(h)  = h * (log1p(h * (2 / unimodal_denom)) - log1p(h * e_1mr(h)))
+    //   dg_dr(h) = (h * h) / (1 + h * e_1mr(h))
+    //   var_U(h) = dg_dr(h)^2 * (3 / (80 * h))  [exact Uniform delta-method Var(R^2) = 3 / (80*h)]
+    // Drops the single most positive donor from numerator s(h), using full spanning-donor count cnt_h * var_u!
+    int64_t r_max = 0;
+    for (int64_t g = 0; g < D_max; ++g) {
+        int64_t ng = tot_cnt[g], kg = left_cnt[g];
+        if (kg >= 2 && (ng - kg) >= 2) {
+            int64_t len_g = std::min(kg, ng - kg) - 1;  // number of h >= 2 steps (j=0 -> h=2)
+            if (len_g > r_max) r_max = len_g;
+        }
+    }
+    if (r_max == 0) { h_out = 0; return 0.0; }
+
+    const double one_m_beta = 2.0 / unimodal_denom;
+    std::vector<double> mu_u((size_t)r_max);
+    std::vector<double> var_u((size_t)r_max);
+    for (int64_t j = 0; j < r_max; ++j) {
+        const double h = (double)(j + 2);
+        const double e_1mr = (h - 1.0) / (4.0 * h - 1.0);
+        const double he = h * e_1mr;
+        mu_u[(size_t)j] = h * (std::log1p(h * one_m_beta) - std::log1p(he));
+        const double dg_dr = (h * h) / (1.0 + he);
+        var_u[(size_t)j] = (dg_dr * dg_dr) * (3.0 / (80.0 * h));
+    }
+
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    std::vector<double> tot_c((size_t)r_max, 0.0);
+    std::vector<double> tot_v((size_t)r_max, 0.0);
+    std::vector<double> max_c((size_t)r_max, neg_inf);
+    std::vector<double> var_at_max((size_t)r_max, 0.0);
+    std::vector<double> top1_z((size_t)r_max, neg_inf);
+    std::vector<double> top2_z((size_t)r_max, neg_inf);
+    int64_t D_span = 0;
+
+    auto update_h = [&](int64_t idx_h, double zc, double vu) {
+        tot_c[(size_t)idx_h] += zc;
+        tot_v[(size_t)idx_h] += vu;
+        if (zc > max_c[(size_t)idx_h] || (zc == max_c[(size_t)idx_h] && vu < var_at_max[(size_t)idx_h])) {
+            max_c[(size_t)idx_h] = zc;
+            var_at_max[(size_t)idx_h] = vu;
+        }
+        const double z_std = zc / std::sqrt(std::max(vu, 1e-12));
+        if (z_std >= top1_z[(size_t)idx_h]) {
+            top2_z[(size_t)idx_h] = top1_z[(size_t)idx_h];
+            top1_z[(size_t)idx_h] = z_std;
+        } else if (z_std > top2_z[(size_t)idx_h]) {
+            top2_z[(size_t)idx_h] = z_std;
+        }
+    };
+
+    for (int64_t g = 0; g < D_max; ++g) {
+        int64_t ng = tot_cnt[g], kg = left_cnt[g];
+        if (kg < 2 || (ng - kg) < 2) continue;
+        D_span += 1;
+        const double* x = vals.data() + ptr[g];
+        const double m = 0.5 * (x[kg - 1] + x[kg]);
+        const int64_t lg = std::min(kg, ng - kg);
+        double p_s = 0.0, q_s = 0.0, sq_s = 0.0;
+        double last_zc = 0.0, last_vu = 1e-12;
+        for (int64_t j = 0; j < lg; ++j) {
+            const double a = x[kg - 1 - j] - m;
+            const double b = x[kg + j] - m;
+            p_s += a;
+            q_s += b;
+            sq_s += a * a + b * b;
+            if (j >= 1) {
+                const int64_t idx_h = j - 1;
+                const double h = (double)(j + 1);
+                const double num = (p_s - q_s) * (p_s - q_s);
+                const double den = 2.0 * h * sq_s - (p_s + q_s) * (p_s + q_s);
+                const double r = (den > 0.0) ? (num / den) : 0.0;
+                const double z = h * (std::log1p(h * one_m_beta) - std::log1p(h * (1.0 - r)));
+                last_zc = z - mu_u[(size_t)idx_h];
+                last_vu = var_u[(size_t)idx_h];
+                update_h(idx_h, last_zc, last_vu);
+            }
+        }
+        // Capped-h extension: each spanning donor contributes at h_d = min(h, m_d) with exact variance var_u(h_d).
+        for (int64_t idx_h = lg - 1; idx_h < r_max; ++idx_h) {
+            update_h(idx_h, last_zc, last_vu);
+        }
+    }
+    if (D_span < 2) { h_out = 0; return 0.0; }
+
+    // Exact D-invariant union bound over (1) leave-one-donor-out pooled Z^2/2 and
+    // (2) 2nd-order-statistic donor-pair Bonferroni tail P_0(Z_(2) >= t) <= C(D_span, 2) * exp(-t^2).
+    const double pair_pen = std::log(0.5 * (double)D_span * (double)(D_span - 1));
+    const double log2_c = std::log(2.0);
+    double best_score = 0.0;
+    int64_t best_i = 0;
+    for (int64_t j = 0; j < r_max; ++j) {
+        const double net = tot_c[(size_t)j] - max_c[(size_t)j];
+        const double v_net = std::max(tot_v[(size_t)j] - var_at_max[(size_t)j], 1e-12);
+        const double s_pool = (net > 0.0) ? (0.5 * (net * net) / v_net) : 0.0;
+        const double z2 = (top2_z[(size_t)j] > 0.0) ? top2_z[(size_t)j] : 0.0;
+        const double s_pair = std::max(z2 * z2 - pair_pen, 0.0);
+        const double sc = std::max(std::max(s_pool, s_pair) - log2_c, 0.0);
+        if (sc > best_score) {
+            best_score = sc;
+            best_i = j;
+        }
+    }
+    h_out = best_i + 2;
+    return best_score;
+}
+
+ISOCLINE_API void proposals_search_batch_c(
+    int64_t n,
+    int64_t r_F,
+    int64_t n_dirs,
+    int64_t D_max,
+    const double* F,        // (n, r_F) row-major whitened basis
+    const double* U_init,   // (n_dirs, n) row-major initial 1D projections
+    const int64_t* d,       // (n,) donor indices in 0..D_max-1
+    double unimodal_denom,
+    int64_t max_iter,
+    double* scores_out,     // (n_dirs,) valley evidence score (-inf if invalid)
+    int64_t* h_out,         // (n_dirs,)
+    int64_t* size_out,      // (n_dirs,) left size t
+    uint8_t* labels_out     // (n_dirs, n) left-side boolean mask for each converged dir
+) {
+    // Strictly deterministic OpenMP parallel evaluation of ALL n_dirs projection-pursuit paths!
+    // Each path j starts from U_init[j], iterates exact 1D Ward cut + v = F @ (F^T @ y) until fixed point,
+    // and evaluates exact LODO donor valley evidence.
+    #pragma omp parallel
+    {
+        std::vector<double> v_cur((size_t)n);
+        std::vector<int64_t> ord((size_t)n);
+        std::vector<double> obj((size_t)(n > 1 ? n - 1 : 1));
+        std::vector<double> fty((size_t)r_F);
+        std::vector<uint8_t> y_cur((size_t)n);
+        std::vector<uint8_t> y_prev((size_t)n);
+        RadixScratch rsc;
+
+        #pragma omp for schedule(dynamic, 1)
+        for (int64_t j = 0; j < n_dirs; ++j) {
+            const double* u0 = U_init + (size_t)j * (size_t)n;
+            std::copy(u0, u0 + n, v_cur.begin());
+            bool has_prev = false;
+            bool converged = false;
+            int64_t t_cut = 0;
+            double val_cut = 0.0;
+
+            for (int64_t iter = 0; iter < max_iter; ++iter) {
+                if (!best_cut_1d_impl(n, v_cur.data(), ord, obj, rsc, t_cut, val_cut)) {
+                    break;
+                }
+                std::fill(y_cur.begin(), y_cur.end(), 0);
+                for (int64_t k = t_cut; k < n; ++k) y_cur[ord[k]] = 1;
+                // Canonicalize label polarity (y vs ~y) identically to Python packbits(y) <= packbits(~y)
+                if (y_cur[0] == 1) {
+                    for (int64_t i = 0; i < n; ++i) y_cur[i] ^= 1;
+                }
+                if (has_prev && y_cur == y_prev) {
+                    converged = true;
+                    break;
+                }
+                y_prev = y_cur;
+                has_prev = true;
+
+                // v_next = F @ (F^T @ y_right), where y_right[ord[k]] = 1 for k >= t_cut
+                std::fill(fty.begin(), fty.end(), 0.0);
+                for (int64_t k = t_cut; k < n; ++k) {
+                    const double* fr = F + (size_t)ord[k] * (size_t)r_F;
+                    for (int64_t c = 0; c < r_F; ++c) fty[c] += fr[c];
+                }
+                for (int64_t i = 0; i < n; ++i) {
+                    const double* fr = F + (size_t)i * (size_t)r_F;
+                    double acc = 0.0;
+                    for (int64_t c = 0; c < r_F; ++c) acc += fr[c] * fty[c];
+                    v_cur[i] = acc;
+                }
+                double sgn = canonical_odd_sign_c(n, v_cur.data());
+                if (sgn < 0.0) {
+                    for (int64_t i = 0; i < n; ++i) v_cur[i] = -v_cur[i];
+                }
+            }
+
+            if (!converged) {
+                scores_out[j] = -std::numeric_limits<double>::infinity();
+                h_out[j] = 0;
+                size_out[j] = 0;
+                continue;
+            }
+            int64_t h_j = 0;
+            double ev = donor_valley_evidence_impl(n, D_max, v_cur.data(), d, ord, t_cut, unimodal_denom, h_j);
+            scores_out[j] = ev;
+            h_out[j] = h_j;
+            size_out[j] = t_cut;
+            uint8_t* lout = labels_out + (size_t)j * (size_t)n;
+            std::fill(lout, lout + n, 0);
+            for (int64_t k = 0; k < t_cut; ++k) lout[ord[k]] = 1;
+        }
+    }
+}
+
+
+ISOCLINE_API void csr_donor_moments_f32_i32_c(
+    int64_t n_rows, int64_t n_cols, int64_t D_act,
+    const int64_t* indptr, const int32_t* indices, const float* data,
+    const int32_t* d_map_row, const double* inv_L, const double* w_row, const double* wt_row,
+    double* mu_out, double* sq_w_out, double* sq_wt_out
+) {
+    csr_donor_moments_impl<float, int32_t>(n_rows, n_cols, D_act, indptr, indices, data, d_map_row, inv_L, w_row, wt_row, mu_out, sq_w_out, sq_wt_out);
+}
+ISOCLINE_API void csr_donor_moments_f64_i32_c(
+    int64_t n_rows, int64_t n_cols, int64_t D_act,
+    const int64_t* indptr, const int32_t* indices, const double* data,
+    const int32_t* d_map_row, const double* inv_L, const double* w_row, const double* wt_row,
+    double* mu_out, double* sq_w_out, double* sq_wt_out
+) {
+    csr_donor_moments_impl<double, int32_t>(n_rows, n_cols, D_act, indptr, indices, data, d_map_row, inv_L, w_row, wt_row, mu_out, sq_w_out, sq_wt_out);
+}
+ISOCLINE_API void csr_donor_moments_f32_i64_c(
+    int64_t n_rows, int64_t n_cols, int64_t D_act,
+    const int64_t* indptr, const int64_t* indices, const float* data,
+    const int32_t* d_map_row, const double* inv_L, const double* w_row, const double* wt_row,
+    double* mu_out, double* sq_w_out, double* sq_wt_out
+) {
+    csr_donor_moments_impl<float, int64_t>(n_rows, n_cols, D_act, indptr, indices, data, d_map_row, inv_L, w_row, wt_row, mu_out, sq_w_out, sq_wt_out);
+}
+
+ISOCLINE_API void csr_donor_moments_f64_i64_c(
+    int64_t n_rows, int64_t n_cols, int64_t D_act,
+    const int64_t* indptr, const int64_t* indices, const double* data,
+    const int32_t* d_map_row, const double* inv_L, const double* w_row, const double* wt_row,
+    double* mu_out, double* sq_w_out, double* sq_wt_out
+) {
+    csr_donor_moments_impl<double, int64_t>(n_rows, n_cols, D_act, indptr, indices, data, d_map_row, inv_L, w_row, wt_row, mu_out, sq_w_out, sq_wt_out);
+}
+
+ISOCLINE_API void csr_scaled_ata_f32_i32_c(
+    int64_t n_rows, int64_t n_cols,
+    const int64_t* indptr, const int32_t* indices, const float* data,
+    const double* wt_sqrt_row, const double* m_vec, double* ata_out, double* work_buf
+) {
+    csr_scaled_ata_impl<float, int32_t>(n_rows, n_cols, indptr, indices, data, wt_sqrt_row, m_vec, ata_out, work_buf);
+}
+
+ISOCLINE_API void csr_scaled_ata_f64_i32_c(
+    int64_t n_rows, int64_t n_cols,
+    const int64_t* indptr, const int32_t* indices, const double* data,
+    const double* wt_sqrt_row, const double* m_vec, double* ata_out, double* work_buf
+) {
+    csr_scaled_ata_impl<double, int32_t>(n_rows, n_cols, indptr, indices, data, wt_sqrt_row, m_vec, ata_out, work_buf);
+}
+
+ISOCLINE_API void csr_scaled_ata_f32_i64_c(
+    int64_t n_rows, int64_t n_cols,
+    const int64_t* indptr, const int64_t* indices, const float* data,
+    const double* wt_sqrt_row, const double* m_vec, double* ata_out, double* work_buf
+) {
+    csr_scaled_ata_impl<float, int64_t>(n_rows, n_cols, indptr, indices, data, wt_sqrt_row, m_vec, ata_out, work_buf);
+}
+
+ISOCLINE_API void csr_scaled_ata_f64_i64_c(
+    int64_t n_rows, int64_t n_cols,
+    const int64_t* indptr, const int64_t* indices, const double* data,
+    const double* wt_sqrt_row, const double* m_vec, double* ata_out, double* work_buf
+) {
+    csr_scaled_ata_impl<double, int64_t>(n_rows, n_cols, indptr, indices, data, wt_sqrt_row, m_vec, ata_out, work_buf);
+}
+
+ISOCLINE_API void csr_scaled_proj_dense_f32_i32_c(
+    int64_t n_rows, int64_t n_cols, int64_t r_dim,
+    const int64_t* indptr, const int32_t* indices, const float* data,
+    const double* inv_L, const double* V_sc, const double* shift_mu, double* Z_out
+) {
+    csr_scaled_proj_dense_impl<float, int32_t>(n_rows, n_cols, r_dim, indptr, indices, data, inv_L, V_sc, shift_mu, Z_out);
+}
+
+ISOCLINE_API void csr_scaled_proj_dense_f64_i32_c(
+    int64_t n_rows, int64_t n_cols, int64_t r_dim,
+    const int64_t* indptr, const int32_t* indices, const double* data,
+    const double* inv_L, const double* V_sc, const double* shift_mu, double* Z_out
+) {
+    csr_scaled_proj_dense_impl<double, int32_t>(n_rows, n_cols, r_dim, indptr, indices, data, inv_L, V_sc, shift_mu, Z_out);
+}
+
+ISOCLINE_API void csr_scaled_proj_dense_f32_i64_c(
+    int64_t n_rows, int64_t n_cols, int64_t r_dim,
+    const int64_t* indptr, const int64_t* indices, const float* data,
+    const double* inv_L, const double* V_sc, const double* shift_mu, double* Z_out
+) {
+    csr_scaled_proj_dense_impl<float, int64_t>(n_rows, n_cols, r_dim, indptr, indices, data, inv_L, V_sc, shift_mu, Z_out);
+}
+
+ISOCLINE_API void csr_scaled_proj_dense_f64_i64_c(
+    int64_t n_rows, int64_t n_cols, int64_t r_dim,
+    const int64_t* indptr, const int64_t* indices, const double* data,
+    const double* inv_L, const double* V_sc, const double* shift_mu, double* Z_out
+) {
+    csr_scaled_proj_dense_impl<double, int64_t>(n_rows, n_cols, r_dim, indptr, indices, data, inv_L, V_sc, shift_mu, Z_out);
+}
+ISOCLINE_API int64_t cut_1d_em_c(
+    int64_t n,
+    const double* x_sorted,
+    const double* s2_sorted, // nullable
+    int64_t t_ward,
+    int max_iter
+) {
+    if (n < 4 || t_ward <= 1 || t_ward >= n - 1) return t_ward;
+    if (x_sorted[n - 1] <= x_sorted[0]) return t_ward;
+    // Symmetrically center x_sorted so EM arithmetic is invariant under x -> -x and large constant shifts!
+    const double xm = 0.5 * (x_sorted[0] + x_sorted[n - 1]);
+    double mu = 0.0;
+    for (int64_t i = 0; i < n; ++i) mu += (x_sorted[i] - xm);
+    mu /= static_cast<double>(n);
+    double z2 = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        const double d = (x_sorted[i] - xm) - mu;
+        z2 += d * d;
+    }
+    if (z2 <= 0.0) return t_ward;
+    const double eps_v = z2 / (static_cast<double>(n) * static_cast<double>(n));
+    double w0 = static_cast<double>(t_ward) / static_cast<double>(n);
+    double w1 = 1.0 - w0;
+    double m0 = 0.0, m1 = 0.0;
+    for (int64_t i = 0; i < t_ward; ++i) m0 += (x_sorted[i] - xm);
+    m0 /= static_cast<double>(t_ward);
+    for (int64_t i = t_ward; i < n; ++i) m1 += (x_sorted[i] - xm);
+    m1 /= static_cast<double>(n - t_ward);
+    double vb0 = 0.0, vb1 = 0.0;
+    for (int64_t i = 0; i < t_ward; ++i) {
+        const double d = (x_sorted[i] - xm) - m0;
+        const double s2 = s2_sorted ? s2_sorted[i] : 0.0;
+        vb0 += d * d - s2;
+    }
+    vb0 = std::max(vb0 / static_cast<double>(t_ward), eps_v);
+    for (int64_t i = t_ward; i < n; ++i) {
+        const double d = (x_sorted[i] - xm) - m1;
+        const double s2 = s2_sorted ? s2_sorted[i] : 0.0;
+        vb1 += d * d - s2;
+    }
+    vb1 = std::max(vb1 / static_cast<double>(n - t_ward), eps_v);
+    const double tol = 1e-10 * (1.0 + std::sqrt(z2 / static_cast<double>(n)));
+
+    for (int it = 0; it < max_iter; ++it) {
+        const double lw0 = std::log(std::max(w0, 1e-12));
+        const double lw1 = std::log(std::max(w1, 1e-12));
+        double s0 = 0.0, s1 = 0.0, q0_sum = 0.0, q1_sum = 0.0, q0_x = 0.0, q1_x = 0.0;
+        // Symmetrically paired accumulation (i and n-1-i) -> exact reflection parity under x -> -x!
+        const int64_t half = n / 2;
+        auto acc_pass1 = [&](int64_t idx, double& o_s0, double& o_s1, double& o_q0s, double& o_q1s, double& o_q0x, double& o_q1x) {
+            const double xi = x_sorted[idx] - xm;
+            const double s2 = s2_sorted ? s2_sorted[idx] : 0.0;
+            const double v0 = vb0 + s2, v1 = vb1 + s2;
+            const double d0 = xi - m0, d1 = xi - m1;
+            const double lp0 = lw0 - 0.5 * (std::log(v0) + (d0 * d0) / v0);
+            const double lp1 = lw1 - 0.5 * (std::log(v1) + (d1 * d1) / v1);
+            const double ml = std::max(lp0, lp1);
+            const double e0 = std::exp(lp0 - ml), e1 = std::exp(lp1 - ml);
+            const double den = e0 + e1;
+            const double p0 = e0 / den, p1 = e1 / den;
+            o_s0 = p0; o_s1 = p1;
+            o_q0s = p0 / v0; o_q1s = p1 / v1;
+            o_q0x = o_q0s * xi; o_q1x = o_q1s * xi;
+        };
+        for (int64_t i = 0; i < half; ++i) {
+            double a0, a1, aq0, aq1, ax0, ax1, b0, b1, bq0, bq1, bx0, bx1;
+            acc_pass1(i, a0, a1, aq0, aq1, ax0, ax1);
+            acc_pass1(n - 1 - i, b0, b1, bq0, bq1, bx0, bx1);
+            s0 += (a0 + b0); s1 += (a1 + b1);
+            q0_sum += (aq0 + bq0); q1_sum += (aq1 + bq1);
+            q0_x += (ax0 + bx0); q1_x += (ax1 + bx1);
+        }
+        if (n % 2 == 1) {
+            double a0, a1, aq0, aq1, ax0, ax1;
+            acc_pass1(half, a0, a1, aq0, aq1, ax0, ax1);
+            s0 += a0; s1 += a1; q0_sum += aq0; q1_sum += aq1; q0_x += ax0; q1_x += ax1;
+        }
+        if (s0 < 2.0 || s1 < 2.0) break;
+        const double nm0 = q0_x / std::max(q0_sum, 1e-30);
+        const double nm1 = q1_x / std::max(q1_sum, 1e-30);
+        double nvb0 = 0.0, nvb1 = 0.0;
+        auto acc_pass2 = [&](int64_t idx, double& o_v0, double& o_v1) {
+            const double xi = x_sorted[idx] - xm;
+            const double s2 = s2_sorted ? s2_sorted[idx] : 0.0;
+            const double v0 = vb0 + s2, v1 = vb1 + s2;
+            const double d0 = xi - m0, d1 = xi - m1;
+            const double lp0 = lw0 - 0.5 * (std::log(v0) + (d0 * d0) / v0);
+            const double lp1 = lw1 - 0.5 * (std::log(v1) + (d1 * d1) / v1);
+            const double ml = std::max(lp0, lp1);
+            const double e0 = std::exp(lp0 - ml), e1 = std::exp(lp1 - ml);
+            const double den = e0 + e1;
+            const double p0 = e0 / den, p1 = e1 / den;
+            const double nd0 = xi - nm0, nd1 = xi - nm1;
+            o_v0 = p0 * (nd0 * nd0 - s2);
+            o_v1 = p1 * (nd1 * nd1 - s2);
+        };
+        for (int64_t i = 0; i < half; ++i) {
+            double av0, av1, bv0, bv1;
+            acc_pass2(i, av0, av1);
+            acc_pass2(n - 1 - i, bv0, bv1);
+            nvb0 += (av0 + bv0);
+            nvb1 += (av1 + bv1);
+        }
+        if (n % 2 == 1) {
+            double av0, av1;
+            acc_pass2(half, av0, av1);
+            nvb0 += av0; nvb1 += av1;
+        }
+        nvb0 = std::max(nvb0 / s0, eps_v);
+        nvb1 = std::max(nvb1 / s1, eps_v);
+        const double nw0 = s0 / static_cast<double>(n);
+        const double nw1 = s1 / static_cast<double>(n);
+        const double diff = std::abs(nm0 - m0) + std::abs(nm1 - m1) + std::abs(nvb0 - vb0) + std::abs(nvb1 - vb1);
+        m0 = nm0; m1 = nm1; vb0 = nvb0; vb1 = nvb1; w0 = nw0; w1 = nw1;
+        if (diff <= tol) break;
+    }
+    if (m0 > m1) {
+        std::swap(m0, m1); std::swap(vb0, vb1); std::swap(w0, w1);
+    }
+    double s2_med = 0.0;
+    if (s2_sorted) {
+        std::vector<double> tmp(s2_sorted, s2_sorted + n);
+        const int64_t mid = n / 2;
+        std::nth_element(tmp.begin(), tmp.begin() + mid, tmp.end());
+        if (n % 2 == 1) {
+            s2_med = tmp[mid];
+        } else {
+            double hi = tmp[mid];
+            double lo = *std::max_element(tmp.begin(), tmp.begin() + mid);
+            s2_med = 0.5 * (lo + hi);
+        }
+    }
+    const double v0m = vb0 + s2_med, v1m = vb1 + s2_med;
+    const double lw0 = std::log(std::max(w0, 1e-12)) - 0.5 * std::log(v0m);
+    const double lw1 = std::log(std::max(w1, 1e-12)) - 0.5 * std::log(v1m);
+    auto f_diff = [&](double x) -> double {
+        const double d0 = x - m0, d1 = x - m1;
+        return (lw1 - 0.5 * (d1 * d1) / v1m) - (lw0 - 0.5 * (d0 * d0) / v0m);
+    };
+    // Exact symmetric interior Bayes crossing x* in (m0, m1): requires comp 0 to dominate at m0 and comp 1 at m1!
+    if (!(f_diff(m0) < 0.0 && f_diff(m1) > 0.0)) return t_ward;
+    double lo = m0, hi = m1;
+    for (int it = 0; it < 60; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (f_diff(mid) < 0.0) lo = mid;
+        else hi = mid;
+    }
+    const double x_star = 0.5 * (lo + hi);
+    // Symmetric tie-break around n/2 when x_star hits an exact sample point
+    int64_t t_lo = 0, t_hi = 0;
+    while (t_lo < n && (x_sorted[t_lo] - xm) < x_star) ++t_lo;
+    t_hi = t_lo;
+    while (t_hi < n && (x_sorted[t_hi] - xm) <= x_star) ++t_hi;
+    const double half_n = 0.5 * static_cast<double>(n);
+    const int64_t t_em = (std::abs(static_cast<double>(t_lo) - half_n) <= std::abs(static_cast<double>(t_hi) - half_n)) ? t_lo : t_hi;
+    if (t_em <= 1 || t_em >= n - 1 || x_sorted[t_em] <= x_sorted[t_em - 1]) return t_ward;
+    return t_em;
+}
+
+
+ISOCLINE_API void csr_scaled_ata_block_f32_i32_c(
+    int64_t n_rows, int64_t n_cols, int64_t B,
+    const int64_t* indptr, const int32_t* indices, const float* data,
+    const double* wt_sqrt_row, const double* M_mat, double* ata_out, double* work_buf
+) {
+    csr_scaled_ata_block_impl<float, int32_t>(n_rows, n_cols, B, indptr, indices, data, wt_sqrt_row, M_mat, ata_out, work_buf);
+}
+
+ISOCLINE_API void csr_scaled_ata_block_f64_i32_c(
+    int64_t n_rows, int64_t n_cols, int64_t B,
+    const int64_t* indptr, const int32_t* indices, const double* data,
+    const double* wt_sqrt_row, const double* M_mat, double* ata_out, double* work_buf
+) {
+    csr_scaled_ata_block_impl<double, int32_t>(n_rows, n_cols, B, indptr, indices, data, wt_sqrt_row, M_mat, ata_out, work_buf);
+}
+
+ISOCLINE_API void csr_scaled_ata_block_f32_i64_c(
+    int64_t n_rows, int64_t n_cols, int64_t B,
+    const int64_t* indptr, const int64_t* indices, const float* data,
+    const double* wt_sqrt_row, const double* M_mat, double* ata_out, double* work_buf
+) {
+    csr_scaled_ata_block_impl<float, int64_t>(n_rows, n_cols, B, indptr, indices, data, wt_sqrt_row, M_mat, ata_out, work_buf);
+}
+
+ISOCLINE_API void csr_scaled_ata_block_f64_i64_c(
+    int64_t n_rows, int64_t n_cols, int64_t B,
+    const int64_t* indptr, const int64_t* indices, const double* data,
+    const double* wt_sqrt_row, const double* M_mat, double* ata_out, double* work_buf
+) {
+    csr_scaled_ata_block_impl<double, int64_t>(n_rows, n_cols, B, indptr, indices, data, wt_sqrt_row, M_mat, ata_out, work_buf);
+}
+
+
+ISOCLINE_API void csr_shot_var_batch_f32_i32_c(
+    int64_t n_out, int64_t M,
+    const int64_t* indptr, const int32_t* indices, const float* data,
+    const int64_t* idx_rows, const double* L_sub, const double* A2_mat, double* out_mat
+) {
+    csr_shot_var_batch_impl<float, int32_t>(n_out, M, indptr, indices, data, idx_rows, L_sub, A2_mat, out_mat);
+}
+
+ISOCLINE_API void csr_shot_var_batch_f64_i32_c(
+    int64_t n_out, int64_t M,
+    const int64_t* indptr, const int32_t* indices, const double* data,
+    const int64_t* idx_rows, const double* L_sub, const double* A2_mat, double* out_mat
+) {
+    csr_shot_var_batch_impl<double, int32_t>(n_out, M, indptr, indices, data, idx_rows, L_sub, A2_mat, out_mat);
+}
+
+ISOCLINE_API void csr_shot_var_batch_f32_i64_c(
+    int64_t n_out, int64_t M,
+    const int64_t* indptr, const int64_t* indices, const float* data,
+    const int64_t* idx_rows, const double* L_sub, const double* A2_mat, double* out_mat
+) {
+    csr_shot_var_batch_impl<float, int64_t>(n_out, M, indptr, indices, data, idx_rows, L_sub, A2_mat, out_mat);
+}
+
+ISOCLINE_API void csr_shot_var_batch_f64_i64_c(
+    int64_t n_out, int64_t M,
+    const int64_t* indptr, const int64_t* indices, const double* data,
+    const int64_t* idx_rows, const double* L_sub, const double* A2_mat, double* out_mat
+) {
+    csr_shot_var_batch_impl<double, int64_t>(n_out, M, indptr, indices, data, idx_rows, L_sub, A2_mat, out_mat);
+}
+
+
+ISOCLINE_API void csr_forensic_amp_stats_c(
+    int64_t n_rows, int64_t n_cols, int64_t D, int validate_counts, double tol_s,
+    int type_data, int type_idx,
+    const void* data, const void* indices, const int64_t* indptr,
+    const int32_t* donor_chunk,
+    double* g_s2_amp, int64_t* g_nnz_amp,
+    int64_t* d_ni_cnt, int64_t* d_ck_cnt, double* d_max_val,
+    double* max_val_out, double* min_pos_out
+) {
+    #define DISPATCH_FA(TD, TI) csr_forensic_amp_stats_impl<TD, TI>( \
+        n_rows, n_cols, D, validate_counts, tol_s, indptr, \
+        static_cast<const TI*>(indices), static_cast<const TD*>(data), \
+        donor_chunk, g_s2_amp, g_nnz_amp, d_ni_cnt, d_ck_cnt, d_max_val, max_val_out, min_pos_out)
+    if (type_idx == 0) {
+        if (type_data == 0) DISPATCH_FA(double, int32_t);
+        else if (type_data == 1) DISPATCH_FA(float, int32_t);
+        else if (type_data == 2) DISPATCH_FA(int32_t, int32_t);
+        else DISPATCH_FA(int64_t, int32_t);
+    } else {
+        if (type_data == 0) DISPATCH_FA(double, int64_t);
+        else if (type_data == 1) DISPATCH_FA(float, int64_t);
+        else if (type_data == 2) DISPATCH_FA(int32_t, int64_t);
+        else DISPATCH_FA(int64_t, int64_t);
+    }
+    #undef DISPATCH_FA
+}
+
+
+ISOCLINE_API void radix_argsort_f64_c(
+    int64_t n,
+    const double* v,
+    int64_t* ord_out
+) {
+    std::vector<int64_t> ord;
+    RadixScratch sc;
+    radix_argsort_f64_impl(n, v, ord, sc);
+    if (n > 0) std::memcpy(ord_out, ord.data(), (size_t)n * sizeof(int64_t));
 }
 
 } // extern "C"

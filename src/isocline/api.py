@@ -11,19 +11,28 @@ import scipy.stats as stats
 from statsmodels.stats.multitest import multipletests
 
 from ._backends import resolve_backend
+from ._estimability import resolve_stratum_design
 from .math_core import (
+    canonicalize_sparse_checked,
     iter_row_chunks,
     build_design_and_contrast,
+    build_design_and_contrast_full,
     compute_strata_sufficient_stats,
     fit_isocline_atom,
     fit_joint_stratum_global,
     smyth_phipson_eb,
     asymmetric_ash_shrink,
 )
+from .state_geometry import (
+    pooled_hollow_chart,
+    partition_arm_blind,
+)
 from .manifold import (
+    _is_identifiable_donor_counts,
     build_pure_graph_manifold,
     classify_identifiable_strata,
     combine_weighted_simes,
+    _diffuse_stratum_fields,
     interpolate_cell_isoclines,
 )
 
@@ -51,14 +60,16 @@ class IsoclineResult:
 
         When `compact=True`, returns `(stratum_fields_df, strata_codes)` (shape `(K, len(genes))` and `(N,)`),
         which carries the exact same information in O(K * G + N) RAM instead of materializing dense N x G.
+        Expand with masked indexing (`codes >= 0 -> fields.values[codes]`, `codes < 0 -> NaN`) so filtered
+        all-zero cells (`strata == -1`) map to `NaN` rather than the last state.
         """
         if self._strata is None or self.stratum_log2fc is None:
             raise ValueError("Cell-level isoclines are only available for single-cell results from `isocline.de()`.")
         if shrunk and self.stratum_log2fc_shrunk is None:
             if self._stratum_se is not None and self._stratum_df is not None:
                 K, G = self.stratum_log2fc.shape
-                sh_mat = np.zeros((K, G), dtype=np.float64)
-                lfsr_mat = np.ones((K, G), dtype=np.float64)
+                sh_mat = np.full((K, G), np.nan, dtype=np.float64)
+                lfsr_mat = np.full((K, G), np.nan, dtype=np.float64)
                 lfc_arr = self.stratum_log2fc.values
                 se_arr = self._stratum_se.values
                 df_arr = self._stratum_df.values
@@ -79,15 +90,7 @@ class IsoclineResult:
         sub = src.loc[:, genes].values
 
         if compact:
-            K = sub.shape[0]
-            val_mask_k = np.ones(K, dtype=np.float64) if self._valid_strata is None else self._valid_strata.astype(np.float64)
-            v = sub * val_mask_k[:, None]
-            if self._K_coarse is not None:
-                Kc_v = self._K_coarse * val_mask_k[None, :]
-                dc = Kc_v.sum(axis=1)
-                Pc = np.where(dc > 1e-12, 1.0 / np.maximum(dc, 1e-12), 0.0)[:, None] * Kc_v
-                for _ in range(smooth_steps):
-                    v = Pc @ v
+            v = _diffuse_stratum_fields(sub, self._valid_strata, K_coarse=self._K_coarse, n_smooth=smooth_steps)
             return pd.DataFrame(v, index=src.index, columns=genes), self._strata.copy()
 
         N_c = len(self._strata)
@@ -110,231 +113,6 @@ def _bh_tested_only(pvals: np.ndarray, tested: np.ndarray) -> np.ndarray:
         _, q_t, _, _ = multipletests(pvals[tested], method="fdr_bh")
         padj[tested] = q_t
     return padj
-
-
-def _auto_pca_embedding(
-    Y,
-    donor_idx: np.ndarray,
-    D: int,
-    X1_donor: np.ndarray | None = None,
-    max_comps: int = 50,
-    chunk_size: int = 2_048,
-):
-    """3-pass streaming Grassmannian CS-decomposition spherical empirical-NB Pearson PCA (O(G_sub^2) = 32 MB RAM).
-
-    1. Estimates baseline biological overdispersion phi_glob directly from top-quartile expressed genes
-       (zero hand-set theta) so NB Pearson residuals R_ij = (Y_ij - lib_i p_j) / sqrt(lib_i p_j + phi_glob (lib_i p_j)^2)
-       have zero depth-thinning mean shift at all orders and return rank 0 (K=1) on pure Poisson nulls.
-    2. When X1_donor defines discrete multi-donor contrast levels (grouped via exact GL(q)-invariant SVD row
-       equivalence, strictly invariant to contrast column order, covariate sign, scaling, and reference level),
-       forms each level's Gavish-Donoho projector P_m = V_m V_m^T, spans the union U_ws[:, :max_m r_m] via thin
-       SVD of W_stack = [V_1, ..., V_M], and retains the pooled within-donor directions exceeding the pooled
-       Gavish-Donoho Marchenko-Pastur threshold on G_w_all. This retains both shared cell types and strong
-       condition-exclusive cell states while pruning weak single-arm depth-noise axes and DE rotation axes.
-    3. Projects cell embeddings uniformly onto the unit hypersphere Z_i / ||Z_i||_2 at every retained rank
-       (n_keep >= 1) so binomial depth-thinning radial scaling cancels identically across all ranks (for a
-       1-axis embedding, this maps cells onto {-1, +1}, separating two cell types into two depth-invariant strata).
-    """
-    N, G = Y.shape
-    n_c = min(max_comps, max(1, N - 1), max(1, G - 1))
-    donor_counts = np.bincount(donor_idx, minlength=D).astype(np.float64)
-    pres_d = donor_counts > 0
-    clip_val = float(np.sqrt(float(max(N, 1))))
-
-    lib_tot = 0.0
-    gsum = np.zeros(G, dtype=np.float64)
-    s_y2_l = np.zeros(G, dtype=np.float64)
-    for s, e, blk in iter_row_chunks(Y, chunk_size=chunk_size):
-        if sp.issparse(blk):
-            lib1 = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
-            lib_tot += float(lib1.sum())
-            gsum += np.asarray(blk.sum(axis=0)).ravel().astype(np.float64)
-            b2 = blk.astype(np.float64)
-            b2.data = b2.data ** 2
-            s_y2_l += np.asarray((sp.diags(1.0 / lib1) @ b2).sum(axis=0)).ravel()
-        else:
-            arr = np.maximum(np.asarray(blk, dtype=np.float64), 0.0)
-            lib1 = np.maximum(arr.sum(axis=1), 1.0)
-            lib_tot += float(lib1.sum())
-            gsum += arr.sum(axis=0)
-            s_y2_l += np.sum((arr * arr) / lib1[:, None], axis=0)
-
-    if lib_tot <= 0.0 or not np.any(gsum > 0.0):
-        return np.zeros((N, 0), dtype=np.float64)
-
-    p_g = np.maximum(gsum / lib_tot, 1e-18)
-    var_p = np.where(gsum > 0.0, np.maximum((s_y2_l / p_g - gsum) / float(N), 0.0), 0.0)
-    mean_mu_g = gsum / float(N)
-    pos_mu = mean_mu_g > 0.0
-    expr_m = mean_mu_g >= max(float(np.quantile(mean_mu_g[pos_mu], 0.75)), 1e-6) if np.any(pos_mu) else pos_mu
-    phi_glob = (
-        float(np.median(np.maximum(var_p[expr_m] - 1.0, 0.0) / np.maximum(mean_mu_g[expr_m], 1e-6)))
-        if np.any(expr_m)
-        else 0.0
-    )
-    var_nb = var_p / (1.0 + phi_glob * mean_mu_g)
-    if G > 2000:
-        top_g = np.sort(np.argsort(var_nb)[-2000:])
-    else:
-        top_g = np.arange(G, dtype=np.int64)
-    G_sub = len(top_g)
-    p_sub = p_g[top_g]
-
-    # Exact GL(q)-invariant discrete multi-donor contrast-level equivalence classes
-    lvl_d = None
-    M_lvl = 1
-    if X1_donor is not None and X1_donor.shape[0] == D and X1_donor.shape[1] >= 1:
-        X1c = np.asarray(X1_donor, dtype=np.float64)
-        X1c = X1c - np.mean(X1c, axis=0, keepdims=True)
-        if np.all(np.isfinite(X1c)) and float(np.max(np.abs(X1c))) > 1e-12:
-            U_x, s_x, _ = np.linalg.svd(X1c, full_matrices=False)
-            r_x = int(np.sum(s_x > 1e-8 * float(s_x[0])))
-            if r_x >= 1:
-                Ux_r = U_x[:, :r_x]
-                diff_x = Ux_r[:, None, :] - Ux_r[None, :, :]
-                adj_x = np.sum(diff_x * diff_x, axis=2) < 1e-12
-                n_uniq, inv_r = sp.csgraph.connected_components(sp.csr_matrix(adj_x), directed=False)
-                lvl_d_cnt = np.bincount(inv_r, minlength=n_uniq)
-                if n_uniq >= 2 and np.all(lvl_d_cnt >= 2):
-                    lvl_d = inv_r.astype(np.int64)
-                    M_lvl = int(n_uniq)
-
-    donor_sums = np.zeros((D, G_sub), dtype=np.float64)
-    sum_sub = np.zeros(G_sub, dtype=np.float64)
-    grams_m = [np.zeros((G_sub, G_sub), dtype=np.float64) for _ in range(M_lvl)]
-    n_m = np.zeros(M_lvl, dtype=np.float64)
-
-    for s, e, blk in iter_row_chunks(Y, chunk_size=chunk_size):
-        d_c = donor_idx[s:e]
-        if sp.issparse(blk):
-            lib1 = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
-            arr_s = blk[:, top_g].toarray().astype(np.float64)
-        else:
-            arr = np.maximum(np.asarray(blk, dtype=np.float64), 0.0)
-            lib1 = np.maximum(arr.sum(axis=1), 1.0)
-            arr_s = arr[:, top_g]
-        mu_b = np.outer(lib1, p_sub)
-        arr_s -= mu_b
-        mu_b *= (1.0 + phi_glob * mu_b)
-        np.maximum(mu_b, 1e-12, out=mu_b)
-        np.sqrt(mu_b, out=mu_b)
-        arr_s /= mu_b
-        np.clip(arr_s, -clip_val, clip_val, out=arr_s)
-        Rc = arr_s
-        sum_sub += Rc.sum(axis=0)
-        M_d = sp.csr_matrix(
-            (np.ones(e - s, dtype=np.float64), (d_c, np.arange(e - s))),
-            shape=(D, e - s),
-        )
-        donor_sums += M_d @ Rc
-        if M_lvl >= 2:
-            lm_c = lvl_d[d_c]
-            for m_i in range(M_lvl):
-                msk = (lm_c == m_i)
-                if np.any(msk):
-                    Rm = Rc[msk]
-                    grams_m[m_i] += Rm.T @ Rm
-                    n_m[m_i] += float(Rm.shape[0])
-        else:
-            grams_m[0] += Rc.T @ Rc
-            n_m[0] += float(e - s)
-
-    def _gd_eigh(G_mat: np.ndarray, N_eff: float):
-        G_mat = 0.5 * (G_mat + G_mat.T)
-        ev_a, V_a = np.linalg.eigh(G_mat)
-        ord_a = np.argsort(ev_a)[::-1]
-        ev = np.maximum(ev_a[ord_a], 0.0)
-        V_a = V_a[:, ord_a]
-        m_d, n_d = float(min(int(max(N_eff, 1.0)), G_sub)), float(max(int(max(N_eff, 1.0)), G_sub))
-        beta = m_d / max(n_d, 1.0)
-        omega_sv = 0.56 * (beta ** 3) - 0.95 * (beta ** 2) + 1.82 * beta + 1.43
-        nz = ev[ev > 1e-12 * max(float(ev[0]), 1e-12)]
-        s_med = float(np.median(np.sqrt(nz))) if len(nz) > 0 else 0.0
-        ev_thresh = (omega_sv * s_med) ** 2
-        rk = min(n_c, int(np.sum(ev[:n_c] > ev_thresh)))
-        return ev, V_a, rk
-
-    if M_lvl >= 2:
-        V_stack_list = []
-        r_list = []
-        for m_i in range(M_lvl):
-            dm = np.where((lvl_d == m_i) & pres_d)[0]
-            if len(dm) > 0:
-                Sm = donor_sums[dm] / np.sqrt(donor_counts[dm])[:, None]
-                G_wm = grams_m[m_i] - Sm.T @ Sm
-            else:
-                G_wm = grams_m[m_i]
-            _, Vm, rm = _gd_eigh(G_wm, n_m[m_i])
-            r_list.append(rm)
-            if rm > 0:
-                V_stack_list.append(Vm[:, :rm])
-        r_max = max(r_list) if r_list else 0
-        if r_max == 0 or not V_stack_list:
-            return np.zeros((N, 0), dtype=np.float64)
-        W_stack = np.hstack(V_stack_list)
-        U_ws, _, _ = np.linalg.svd(W_stack, full_matrices=False)
-        V_sub = U_ws[:, :r_max]
-        G_tot = np.zeros((G_sub, G_sub), dtype=np.float64)
-        for gm in grams_m:
-            G_tot += gm
-        if np.any(pres_d):
-            S_all = donor_sums[pres_d] / np.sqrt(donor_counts[pres_d])[:, None]
-            G_w_all = G_tot - S_all.T @ S_all
-        else:
-            G_w_all = G_tot
-        ev_all_p, _, _ = _gd_eigh(G_w_all, float(N))
-        m_da, n_da = float(min(N, G_sub)), float(max(N, G_sub))
-        ba = m_da / max(n_da, 1.0)
-        om_a = 0.56 * (ba ** 3) - 0.95 * (ba ** 2) + 1.82 * ba + 1.43
-        nz_a = ev_all_p[ev_all_p > 1e-12 * max(float(ev_all_p[0]), 1e-12)]
-        ev_th_all = (om_a * (float(np.median(np.sqrt(nz_a))) if len(nz_a) > 0 else 0.0)) ** 2
-        G_red = V_sub.T @ (0.5 * (G_w_all + G_w_all.T)) @ V_sub
-        ev_red, Q_red = np.linalg.eigh(0.5 * (G_red + G_red.T))
-        ev_red = np.maximum(ev_red[::-1], 0.0)
-        Q_red = Q_red[:, ::-1]
-        n_keep = min(r_max, int(np.sum(ev_red > ev_th_all)))
-        if n_keep == 0:
-            return np.zeros((N, 0), dtype=np.float64)
-        V = (V_sub @ Q_red[:, :n_keep]).copy()
-    else:
-        if np.any(pres_d):
-            S_all = donor_sums[pres_d] / np.sqrt(donor_counts[pres_d])[:, None]
-            G_w_all = grams_m[0] - S_all.T @ S_all
-        else:
-            G_w_all = grams_m[0]
-        _, V_a, n_keep = _gd_eigh(G_w_all, float(N))
-        if n_keep == 0:
-            return np.zeros((N, 0), dtype=np.float64)
-        V = V_a[:, :n_keep].copy()
-
-    max_abs_idx = np.argmax(np.abs(V), axis=0)
-    signs = np.sign(V[max_abs_idx, np.arange(n_keep)])
-    signs = np.where(signs == 0, 1.0, signs)
-    V = V * signs[None, :]
-
-    Z = np.empty((N, n_keep), dtype=np.float64)
-    mean_sub = sum_sub / float(N)
-    shift_v = mean_sub @ V
-    for s, e, blk in iter_row_chunks(Y, chunk_size=chunk_size):
-        if sp.issparse(blk):
-            lib1 = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
-            arr_s = blk[:, top_g].toarray().astype(np.float64)
-        else:
-            arr = np.maximum(np.asarray(blk, dtype=np.float64), 0.0)
-            lib1 = np.maximum(arr.sum(axis=1), 1.0)
-            arr_s = arr[:, top_g]
-        mu_b = np.outer(lib1, p_sub)
-        arr_s -= mu_b
-        mu_b *= (1.0 + phi_glob * mu_b)
-        np.maximum(mu_b, 1e-12, out=mu_b)
-        np.sqrt(mu_b, out=mu_b)
-        arr_s /= mu_b
-        np.clip(arr_s, -clip_val, clip_val, out=arr_s)
-        Rc = arr_s
-        Z[s:e] = Rc @ V - shift_v[None, :]
-    z_nrm = np.sqrt(np.sum(Z * Z, axis=1, keepdims=True))
-    Z = Z / np.maximum(z_nrm, 1e-12)
-    return Z
 
 
 def _deduplicate_names(names: list[str]) -> list[str]:
@@ -439,7 +217,7 @@ def bulk(
         meta_aligned = _drop_unused_categories(metadata.loc[sample_ids])
         Y = np.asarray(counts.values, dtype=np.float64)
     else:
-        Y = counts
+        Y = canonicalize_sparse_checked(counts)
         meta_aligned = _drop_unused_categories(metadata)
         if gene_names is None:
             gene_names = [f"G{g}" for g in range(Y.shape[1])]
@@ -510,6 +288,454 @@ def bulk(
     )
 
 
+
+def _discrete_contrast_level_masks(X1: np.ndarray, D: int) -> list[np.ndarray] | None:
+    """Return per-level donor boolean masks if X1 encodes a discrete factor (2 <= M <= D//2), else None."""
+    if X1.shape[1] < 1 or D < 4:
+        return None
+    uniq_rows = np.unique(np.round(X1, 8), axis=0)
+    if 2 <= len(uniq_rows) <= max(2, D // 2):
+        masks = [np.all(np.isclose(X1, row, atol=1e-7), axis=1) for row in uniq_rows]
+        if all(int(np.sum(m)) >= 2 for m in masks):
+            return masks
+    return None
+
+
+def _run_state_geometry_de(
+    Y,
+    donor_idx: np.ndarray,
+    D: int,
+    X: np.ndarray,
+    X0: np.ndarray,
+    X1: np.ndarray,
+    coef_cols: list[str],
+    gene_names: list[str],
+    obs_names: list[str],
+    block_id: np.ndarray | None,
+    off_dg: np.ndarray | None,
+    wt_dg: np.ndarray | None,
+    lfc_threshold: float,
+    compute_stratum_shrink: bool,
+    backend: str,
+    chunk_size: int,
+    t0: float,
+    X_raw: np.ndarray | None = None,
+    L_raw: np.ndarray | None = None,
+) -> IsoclineResult:
+    """Arm-blind donor-conditioned state geometry + per-state calibrated Firth QLF + Bonferroni + BH."""
+    N_orig, G = Y.shape
+    p0, q = X0.shape[1], X1.shape[1]
+
+    # 0. Stream-validate finite nonnegative counts AND identify zero-total empty cells BEFORE spectral chart!
+    L_cell_all = np.empty(N_orig, dtype=np.float64)
+    if sp.isspmatrix_csr(Y) or isinstance(Y, sp.csr_array):
+        ip_v, da_v = Y.indptr, Y.data
+        for pos0 in range(0, da_v.size, 2_000_000):
+            sl = da_v[pos0:pos0 + 2_000_000]
+            if not np.all(np.isfinite(sl)):
+                raise ValueError("Input count matrix contains NaN or Inf values.")
+            if float(np.min(sl)) < -1e-9:
+                raise ValueError("Isocline requires nonnegative raw counts (found negative values).")
+        for s_c in range(0, N_orig, 4096):
+            e_c = min(N_orig, s_c + 4096)
+            pos0, pos1 = int(ip_v[s_c]), int(ip_v[e_c])
+            if pos1 == pos0:
+                L_cell_all[s_c:e_c] = 0.0
+            else:
+                lens = np.diff(ip_v[s_c:e_c + 1])
+                nz_r = lens > 0
+                L_cell_all[s_c:e_c] = 0.0
+                if np.any(nz_r):
+                    offs = np.cumsum(lens[nz_r]) - lens[nz_r]
+                    L_cell_all[s_c:e_c][nz_r] = np.add.reduceat(da_v[pos0:pos1].astype(np.float64, copy=False), offs)
+    else:
+        val_cs = min(chunk_size, 512) if not sp.issparse(Y) else chunk_size
+        for s_c, e_c, blk_c in iter_row_chunks(Y, chunk_size=val_cs):
+            if sp.issparse(blk_c):
+                dat = blk_c.data
+                if dat.size > 0:
+                    if not np.all(np.isfinite(dat)):
+                        raise ValueError("Input count matrix contains NaN or Inf values.")
+                    if float(np.min(dat)) < -1e-9:
+                        raise ValueError("Isocline requires nonnegative raw counts (found negative values).")
+                L_cell_all[s_c:e_c] = np.asarray(blk_c.sum(axis=1), dtype=np.float64).ravel()
+            else:
+                arr = np.asarray(blk_c, dtype=np.float64)
+                if arr.size > 0:
+                    if not np.all(np.isfinite(arr)):
+                        raise ValueError("Input count matrix contains NaN or Inf values.")
+                    if float(np.min(arr)) < -1e-9:
+                        raise ValueError("Isocline requires nonnegative raw counts (found negative values).")
+                L_cell_all[s_c:e_c] = np.sum(arr, axis=1)
+
+    nz_mask = L_cell_all > 0.0
+    n_zero_dropped = int(N_orig - int(np.sum(nz_mask)))
+    if n_zero_dropped > 0:
+        warnings.warn(
+            f"Dropped {n_zero_dropped} zero-total (all-zero) cells ({100.0 * n_zero_dropped / max(N_orig, 1):.2f}%) "
+            "before arm-blind state partitioning.",
+            UserWarning,
+            stacklevel=3,
+        )
+        Y_work = Y[nz_mask] if not hasattr(Y, "file") else Y[np.flatnonzero(nz_mask)]
+        donor_work = donor_idx[nz_mask]
+        L_work = L_cell_all[nz_mask]
+    else:
+        Y_work = Y
+        donor_work = donor_idx
+        L_work = L_cell_all
+
+    N = Y_work.shape[0]
+    if N == 0:
+        strata_full = np.full(N_orig, -1, dtype=np.int64)
+        strata_work = np.zeros(0, dtype=np.int64)
+        K = 1
+        chart_diag = {"rank": 0, "nmv": 0, "boundary": np.nan, "n_genes_active": 0}
+        geo_diag = {"K": 1, "K_tree": 1, "frame": {"resolved": True}, "tree": []}
+    else:
+        # 1. Arm-blind donor-conditioned hollow correlation chart + rotation-invariant unimodal tree partition
+        Z_chart, chart_diag = pooled_hollow_chart(Y_work, donor_work, D, chunk_size=chunk_size)
+        _V_sc_chart = chart_diag.pop("V_sc", None)
+        strata_work, geo_diag = partition_arm_blind(Z_chart, L_work, donor_work, Y_raw=Y_work, V_sc=_V_sc_chart)
+        del _V_sc_chart
+        K = int(geo_diag["K"])
+        if n_zero_dropped > 0:
+            strata_full = np.full(N_orig, -1, dtype=np.int64)
+            strata_full[nz_mask] = strata_work
+        else:
+            strata_full = strata_work
+    stratum_names = [f"state_{k}" for k in range(K)]
+
+    # 2. Sufficient statistics + count validation (advisory binary/non-int/per-donor warnings)
+    st_all = compute_strata_sufficient_stats(
+        Y_work, donor_work, strata_work, K=K, D=D, backend=backend, chunk_size=chunk_size,
+    )
+    C_kdg, L_kd, cnt_kd = st_all["C"], st_all["L"], st_all["count"]
+
+    # 3. Exact raw-(X, L) conditional linear estimability & leave-one-unit support certification
+    level_masks = _discrete_contrast_level_masks(X1, D)  # diagnostic display only (not a support gate)
+    X_raw_eff = X if X_raw is None else X_raw
+    if L_raw is None:
+        L_raw_eff = np.zeros((q, X_raw_eff.shape[1]), dtype=np.float64)
+        L_raw_eff[:, p0:] = np.eye(q, dtype=np.float64)
+    else:
+        L_raw_eff = L_raw
+    valid_strata = np.zeros(K, dtype=bool)
+    da_only_strata = np.zeros(K, dtype=bool)
+    unsupported_summary: list[dict] = []
+    unsupported_cells = 0
+    stratum_designs: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, int]] = {}
+    stratum_support_diag: list[dict] = []
+
+    for k in range(K):
+        d_cnt_k = cnt_kd[k]
+        has_cells = (L_kd[k] > 0.0) & (d_cnt_k > 0)
+        n_cells_k = int(np.sum(d_cnt_k))
+        n_act_d = int(np.sum(has_cells))
+        if K == 1:
+            ok_k = True
+            stratum_designs[k] = (X, X0, X1, max(n_act_d - X.shape[1], 1))
+            stratum_support_diag.append({"stratum": stratum_names[k], "supported": True, "route": "single_stratum", "rho_min": 1.0, "nuisance_rank": p0, "reason": None})
+        else:
+            est_k = resolve_stratum_design(X_raw_eff, L_raw_eff, has_cells, block_id=block_id)
+            ok_k = bool(est_k["supported"])
+            stratum_support_diag.append({
+                "stratum": stratum_names[k],
+                "supported": ok_k,
+                "route": est_k["route"],
+                "rho_min": round(float(est_k["rho_min"]), 6),
+                "nuisance_rank": int(est_k["p0_stratum"]),
+                "reason": est_k["reason"],
+            })
+            if ok_k:
+                Xk = est_k["X_stratum"]
+                p0k = int(est_k["p0_stratum"])
+                stratum_designs[k] = (Xk, Xk[:, :p0k], Xk[:, p0k:], int(est_k["df_resid_active"]))
+        if ok_k:
+            valid_strata[k] = True
+        else:
+            if n_cells_k > 0:
+                da_only_strata[k] = True
+                unsupported_cells += n_cells_k
+                dpl = [int(np.sum(has_cells & lm)) for lm in level_masks] if level_masks is not None else None
+                unsupported_summary.append({
+                    "stratum": stratum_names[k],
+                    "n_cells": n_cells_k,
+                    "n_active_donors": n_act_d,
+                    "donors_per_level": dpl,
+                    "reason": stratum_support_diag[-1]["reason"],
+                    "rho_min": stratum_support_diag[-1]["rho_min"],
+                })
+
+    if unsupported_summary:
+        u_frac = float(unsupported_cells) / float(max(N, 1))
+        dpl_str = ", ".join(
+            f"{u['stratum']}({u['n_cells']} cells, donors_per_level={u['donors_per_level']})"
+            for u in unsupported_summary[:5]
+        )
+        warnings.warn(
+            f"Excluded {len(unsupported_summary)} design-unsupported state(s) covering {100.0 * u_frac:.1f}% of cells "
+            f"[{dpl_str}]. Pass strata_key= (or an explicit basis=) if these represent the same cell type undergoing a strong shift.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+    val_k = np.flatnonzero(valid_strata)
+    inference_mode = "state_geometry_auto"
+    fallback_reason = None
+    if len(val_k) == 0 and K > 1:
+        warnings.warn(
+            f"None of the {K} discovered states met multi-donor design support; falling back to a whole-cohort K=1 test "
+            "(diagnostics['inference_mode']='whole_cohort_fallback_no_supported_strata').",
+            UserWarning,
+            stacklevel=3,
+        )
+        inference_mode = "whole_cohort_fallback_no_supported_strata"
+        fallback_reason = "no_design_supported_strata"
+        strata_work = np.zeros(N, dtype=np.int64)
+        strata_full = np.full(N_orig, -1, dtype=np.int64)
+        if N > 0:
+            strata_full[nz_mask] = 0
+        K = 1
+        stratum_names = ["state_0"]
+        st_all = compute_strata_sufficient_stats(
+            Y_work, donor_work, strata_work, K=1, D=D, backend=backend, chunk_size=chunk_size, validate_counts=False,
+        )
+        C_kdg, L_kd, cnt_kd = st_all["C"], st_all["L"], st_all["count"]
+        valid_strata = np.array([True], dtype=bool)
+        da_only_strata = np.array([False], dtype=bool)
+        val_k = np.array([0], dtype=np.int64)
+        stratum_designs = {0: (X, X0, X1, max(int(np.sum(L_kd[0] > 0.0)) - X.shape[1], 1))}
+    strata = strata_full
+
+    n_sup = len(val_k)
+    stratum_lfc = np.full((K, G), np.nan, dtype=np.float64)
+    stratum_lfc_s = np.full((K, G), np.nan, dtype=np.float64)
+    stratum_se = np.full((K, G), np.nan, dtype=np.float64)
+    stratum_p = np.ones((K, G), dtype=np.float64)
+    stratum_lfsr = np.ones((K, G), dtype=np.float64)
+    stratum_df = np.full((K, G), np.nan, dtype=np.float64)
+
+    P_list, LFC_list, LFCS_list, SE_list, STAT_list, LFSR_list, TEST_list, CONV_list = [], [], [], [], [], [], [], []
+    INFL_list, VPR_list, VPRE_list, VGG_list = [], [], [], []
+    d0_vals, k4_vals, geff_vals, sup_p_list = [], [], [], []
+    block_mode_out = "none"
+    block_icc_out = 0.0
+
+    cl_id_glob = None
+    n_cl_glob = None
+    if block_id is not None:
+        _u_blk, cl_id_glob = np.unique(block_id, return_inverse=True)
+        n_cl_glob = int(len(_u_blk))
+
+    for k in val_k:
+        C_in = C_kdg[k]
+        L_in = L_kd[k]
+        kap_in = st_all["kappa"][k]
+        rho_in = st_all["rho"][k]
+        psi_in = st_all["psi_cell"][k]
+
+        X_k, X0_k, X1_k, _df_k = stratum_designs.get(int(k), (X, X0, X1, max(D - X.shape[1], 1)))
+        sup_p_list.append(int(X_k.shape[1]))
+        kap_dg_k = None
+        if st_all.get("kappa_kg") is not None and st_all.get("depth_ratio_kd") is not None:
+            kap_dg_k = np.maximum(1.0 + st_all["depth_ratio_kd"][k][:, None] * (st_all["kappa_kg"][k][None, :] - 1.0), 1.0)
+        am = fit_isocline_atom(
+            C_in, L_in, kap_in, rho_in, psi_in,
+            X_k, X0_k, X1_k, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg, kappa_dg=kap_dg_k,
+            lfc_threshold=float(lfc_threshold), run_shrink=(compute_stratum_shrink or n_sup == 1),
+            warn_low_df=(n_sup == 1), return_influence=(n_sup > 1 and q == 1),
+            cluster_id=cl_id_glob, n_clusters=n_cl_glob, backend=backend,
+        )
+        stratum_lfc[k] = am["log2fc"]
+        stratum_lfc_s[k] = am["log2fc_shrunk"]
+        stratum_se[k] = am["se"]
+        stratum_p[k] = am["pval"]
+        stratum_lfsr[k] = am["lfsr"]
+        stratum_df[k] = am["df_total"]
+
+        P_list.append(am["pval"])
+        LFC_list.append(am["log2fc"])
+        LFCS_list.append(am["log2fc_shrunk"])
+        SE_list.append(am["se"])
+        STAT_list.append(am["stat"])
+        LFSR_list.append(am["lfsr"])
+        TEST_list.append(am["tested"])
+        CONV_list.append(am["converged"])
+        if n_sup > 1 and q == 1 and ("infl_cl" in am):
+            INFL_list.append(am["infl_cl"][0])
+            VPR_list.append(am["v_prior_c"])
+            VPRE_list.append(am["v_prior_eff_c"])
+            VGG_list.append(am["v_gauge_c"])
+        d0_vals.append(float(am["d0_global"]))
+        k4_vals.append(float(am["kappa4_donor"]))
+        geff_vals.append(float(am["geff_ratio"]))
+        block_mode_out = am["block_mode"]
+        block_icc_out = max(block_icc_out, float(am["block_icc"]))
+
+    # 4. Combine across supported states: exact Bonferroni (min_k p_k * n_sup) + BH over tested genes!
+    if n_sup == 1:
+        p_out = P_list[0].copy()
+        lfc_out = LFC_list[0].copy()
+        lfcs_out = LFCS_list[0].copy()
+        se_out = SE_list[0].copy()
+        stat_out = STAT_list[0].copy()
+        lfsr_out = LFSR_list[0].copy()
+        tested_any = TEST_list[0].copy()
+        conv_any = CONV_list[0].copy()
+        p_global = p_out.copy()
+    else:
+        P_mat = np.vstack(P_list)        # (n_sup, G)
+        LFC_mat = np.vstack(LFC_list)
+        LFCS_mat = np.vstack(LFCS_list)
+        SE_mat = np.vstack(SE_list)
+        STAT_mat = np.vstack(STAT_list)
+        LFSR_mat = np.vstack(LFSR_list)
+        TEST_mat = np.vstack(TEST_list)
+        CONV_mat = np.vstack(CONV_list)
+
+        tested_any = np.any(TEST_mat, axis=0)
+        conv_any = np.all(np.where(TEST_mat, CONV_mat, True), axis=0)
+        P_eff = np.where(TEST_mat, np.nan_to_num(P_mat, nan=1.0), 1.0)
+        p_min = np.min(P_eff, axis=0)
+        p_out = np.where(tested_any, np.minimum(1.0, float(n_sup) * p_min), 1.0)
+
+        # Symmetry-respecting tie-averaged effect/se/stat at winning state(s)
+        tied = (P_eff == p_min[None, :]) & TEST_mat
+        n_tied = np.sum(tied, axis=0)
+        has_tie = n_tied > 0
+        def _tie_avg(M_arr, fill_v):
+            num = np.sum(np.where(tied, np.nan_to_num(M_arr, nan=0.0), 0.0), axis=0)
+            return np.where(has_tie, num / np.maximum(n_tied, 1), fill_v)
+
+        lfc_out = _tie_avg(LFC_mat, 0.0) if q == 1 else np.full(G, np.nan)
+        lfcs_out = _tie_avg(LFCS_mat, 0.0) if (q == 1 and compute_stratum_shrink) else lfc_out.copy()
+        se_out = _tie_avg(SE_mat, np.nan) if q == 1 else np.full(G, np.nan)
+        stat_out = _tie_avg(STAT_mat, 0.0)
+        lfsr_out = _tie_avg(LFSR_mat, np.nan) if (q == 1 and compute_stratum_shrink) else np.full(G, np.nan)
+
+        # Calibrated donor-clustered equal-weight (1/K_sup) cross-state global summary (q == 1).
+        # Primary inference remains pval / padj (Bonferroni across supported states + BH).
+        if q == 1 and len(INFL_list) == n_sup:
+            from .math_core import smyth_phipson_eb
+            valid_g = TEST_mat & np.isfinite(SE_mat) & (SE_mat > 1e-12) & np.isfinite(LFC_mat)
+            w_raw = valid_g.astype(np.float64)
+            w_sum = np.sum(w_raw, axis=0)
+            has_g = w_sum > 0.0
+            w_norm = np.where(has_g[None, :], w_raw / np.maximum(w_sum[None, :], 1e-30), 0.0)
+            b_glob = np.sum(w_norm * np.nan_to_num(LFC_mat, nan=0.0), axis=0)
+            INFL_arr = np.stack(INFL_list, axis=0)  # (n_sup, D, G)
+            Phi_dg = np.einsum("kg,kdg->dg", w_norm, INFL_arr)
+            v_obs_cl = np.sum(Phi_dg * Phi_dg, axis=0)
+            VPR_mat = np.vstack(VPR_list)
+            VPRE_mat = np.vstack(VPRE_list)
+            VGG_mat = np.vstack(VGG_list)
+            w2 = w_norm * w_norm
+            v_pr_glob = np.sum(w2 * VPR_mat, axis=0)
+            v_pre_glob = np.sum(w2 * VPRE_mat, axis=0)
+            s2_clus_raw = np.where(has_g & (v_pre_glob > 1e-24), v_obs_cl / np.maximum(v_pre_glob, 1e-30), np.nan)
+            live_d_mask = np.sum(L_kd[val_k], axis=0) > 0.0
+            D_live_glob = max(int(np.sum(live_d_mask)), 1)
+            n_cl_live = int(len(np.unique(block_id[live_d_mask]))) if (block_id is not None and np.any(live_d_mask)) else n_cl_glob
+            p_glob_eff = float(np.median(sup_p_list)) if sup_p_list else float(X.shape[1])
+            if block_id is not None and n_cl_live is not None and block_mode_out == "random_intercept":
+                df_cl_nom = max(float(n_cl_live) - p_glob_eff, 1.0)
+            elif block_id is not None and n_cl_live is not None and block_mode_out == "fixed_schur":
+                df_cl_nom = max(float(D_live_glob - n_cl_live) - max(p_glob_eff - 1.0, 0.0), 1.0)
+            else:
+                df_cl_nom = max(float(D_live_glob) - p_glob_eff, 1.0)
+            k4_med = float(np.median(k4_vals)) if k4_vals else 0.0
+            df_cl_arr = np.full(G, max(df_cl_nom / (1.0 + 0.5 * max(k4_med, 0.0)), 0.5), dtype=np.float64)
+            C_tot_g = np.sum(C_kdg[val_k], axis=(0, 1))
+            lm_g = np.log1p(C_tot_g / float(D_live_glob))
+            eb_cl = smyth_phipson_eb(s2_clus_raw, df_cl_arr, log_mean=lm_g, robust=True)
+            s2_cl_post = np.maximum(eb_cl["s2_post"], 1.0)
+            df_cl_tot = eb_cl["df_total"]
+            v_gg_glob = np.sum(w_norm * np.sqrt(np.maximum(VGG_mat, 0.0)), axis=0) ** 2
+            se_cl_glob = np.sqrt(np.maximum(s2_cl_post * v_pr_glob + v_gg_glob, 1e-30))
+            if lfc_threshold > 0.0:
+                abs_b = np.abs(b_glob)
+                t_hi = (abs_b - lfc_threshold) / np.maximum(se_cl_glob, 1e-12)
+                t_lo = (abs_b + lfc_threshold) / np.maximum(se_cl_glob, 1e-12)
+                p_global = np.where(has_g, np.clip(stats.t.sf(t_hi, df_cl_tot) + stats.t.sf(t_lo, df_cl_tot), 0.0, 1.0), 1.0)
+            else:
+                t_gl = np.abs(b_glob) / np.maximum(se_cl_glob, 1e-12)
+                p_global = np.where(has_g, np.clip(2.0 * stats.t.sf(t_gl, df_cl_tot), 0.0, 1.0), 1.0)
+        else:
+            p_global = p_out.copy()
+
+    padj = _bh_tested_only(p_out, tested_any)
+    table = pd.DataFrame({
+        "gene": gene_names,
+        "log2fc": lfc_out,
+        "log2fc_shrunk": lfcs_out,
+        "peak_log2fc": lfc_out,
+        "se": se_out,
+        "stat": stat_out,
+        "pval": p_out,
+        "padj": padj,
+        "lfsr": lfsr_out,
+        "pval_global": p_global,
+        "pval_smooth": np.ones(G, dtype=np.float64),
+        "pval_rare": p_out,
+        "converged": conv_any,
+    })
+
+    return IsoclineResult(
+        table=table,
+        diagnostics={
+            "mode": inference_mode,
+            "inference_mode": inference_mode,
+            "fallback_reason": fallback_reason,
+            "n_zero_total_cells_dropped": n_zero_dropped,
+            "block_mode": block_mode_out,
+            "block_icc": float(block_icc_out),
+            "basis_used": "within_donor_pca",
+            "reference_measure_mode": "bonferroni_supported_states",
+            "backend": backend,
+            "n_cells": N,
+            "n_donors": D,
+            "n_donors_used_global": int(np.sum(np.sum(L_kd[val_k], axis=0) > 0.0)),
+            "n_genes": G,
+            "n_genes_tested": int(np.sum(tested_any)),
+            "n_nonconverged": int(np.sum(tested_any & ~conv_any)),
+            "contrast_cols": coef_cols,
+            "d0_global": float(np.median(d0_vals)) if d0_vals else np.nan,
+            "kappa4_donor": float(np.median(k4_vals)) if k4_vals else 0.0,
+            "geff_ratio": float(np.median(geff_vals)) if geff_vals else 1.0,
+            "n_strata_total": int(K),
+            "n_strata_identifiable": int(n_sup),
+            "n_strata_da_only": int(np.sum(da_only_strata)),
+            "n_strata_unsupported": len(unsupported_summary),
+            "unsupported_cell_frac": float(unsupported_cells) / max(float(N), 1.0),
+            "unsupported_strata_summary": unsupported_summary,
+            "stratum_support": stratum_support_diag,
+            "state_geometry_rank": int(chart_diag["rank"]),
+            "state_geometry_resolved": bool(geo_diag["frame"]["resolved"]),
+            "n_components": int(K),
+            "has_smooth": False,
+            "has_rare": bool(n_sup > 1),
+            "k_eff": 0,
+            "frac_non_int": float(st_all["frac_non_int"]),
+            "runtime_s": time.perf_counter() - t0,
+        },
+        stratum_log2fc=pd.DataFrame(stratum_lfc, index=stratum_names, columns=gene_names),
+        stratum_log2fc_shrunk=(
+            pd.DataFrame(stratum_lfc_s, index=stratum_names, columns=gene_names) if (compute_stratum_shrink or n_sup == 1) else None
+        ),
+        stratum_pval=pd.DataFrame(stratum_p, index=stratum_names, columns=gene_names),
+        stratum_lfsr=(
+            pd.DataFrame(stratum_lfsr, index=stratum_names, columns=gene_names) if (compute_stratum_shrink or n_sup == 1) else None
+        ),
+        _stratum_se=pd.DataFrame(stratum_se, index=stratum_names, columns=gene_names),
+        _stratum_df=pd.DataFrame(stratum_df, index=stratum_names, columns=gene_names),
+        _obs_names=obs_names,
+        _strata=strata,
+        _K_coarse=None,
+        _valid_strata=valid_strata,
+    )
+
+
 def de(
     adata,
     donor_key: str,
@@ -527,14 +753,22 @@ def de(
     chunk_size: int = 100_000,
     backend: str = "auto",
 ) -> IsoclineResult:
-    """Unified streaming donor-aware continuous manifold, discrete cell-type, blocked/mixed, and bulk DE.
+    """Donor-aware single-cell differential expression across bulk, discrete cell types, or cluster-free cell states.
 
-    Supports in-memory CSR/CSC/dense matrices as well as backed `.h5ad` (`backed="r"`), Zarr, and Dask arrays
-    in constant streaming memory.
+    With ``basis="auto"`` (default), Isocline partitions cells arm-blind using a within-donor hollow
+    correlation chart, a donor-replicated unimodal valley tree, and one-step pooled-within-leaf
+    Mahalanobis assignment, then runs calibrated donor-level Firth QLF per design-supported state
+    combined by Bonferroni and Benjamini-Hochberg. Unimodal single-population shifts (and two-state
+    composition shifts up to ~4 within-state SD apart) stay ``K = 1`` and are tested as global DE;
+    pass an explicit embedding (e.g. ``basis="X_pca"``) to absorb continuous abundance gradients,
+    or pass ``strata_key=`` when cell-type identity is known (including strong cell-type-specific
+    shifts or disjoint condition-specific states). The secondary ``pval_global`` column reports a
+    calibrated donor-clustered equal-weight cross-state summary (reducing identically to ``pval``
+    when ``K = 1`` or for multi-coefficient contrasts ``q >= 2``), while primary inference uses ``pval`` and ``padj``.
     """
     t0 = time.perf_counter()
     b = resolve_backend(backend)
-    Y = adata.layers[layer] if layer is not None else adata.X
+    Y = canonicalize_sparse_checked(adata.layers[layer] if layer is not None else adata.X)
     N, G = Y.shape
     gene_names = _deduplicate_names([str(g) for g in adata.var_names])
     obs_names = adata.obs_names
@@ -558,7 +792,7 @@ def de(
         first_pos = _first_occurrence_positions(donor_idx, D)
         meta_donor = adata.obs.iloc[first_pos].copy()
         meta_donor.index = uniq_donors
-        X, X0, X1, coef_cols, factor_keys = build_design_and_contrast(meta_donor, formula, contrast)
+        X, X0, X1, coef_cols, factor_keys, X_raw_d, L_raw_d = build_design_and_contrast_full(meta_donor, formula, contrast)
         formula_tokens = set()
         for fk in factor_keys:
             formula_tokens.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(fk.name())))
@@ -599,7 +833,7 @@ def de(
         meta_donor.index = uniq_donors
         offset = _subset_optional_dg_matrix(offset, present_mask, uniq_donors, len(meta_ids), G)
         weights = _subset_optional_dg_matrix(weights, present_mask, uniq_donors, len(meta_ids), G)
-        X, X0, X1, coef_cols, _ = build_design_and_contrast(meta_donor, formula, contrast)
+        X, X0, X1, coef_cols, _, X_raw_d, L_raw_d = build_design_and_contrast_full(meta_donor, formula, contrast)
     p, p0, q = X.shape[1], X0.shape[1], X1.shape[1]
 
     off_dg = _validate_optional_dg_matrix(offset, D, G, "offset", nonneg=False)
@@ -614,13 +848,16 @@ def de(
         block_id = block_id.astype(np.int32)
 
     # Exact Bulk / Global Pseudobulk limit when N == D or both basis and strata_key are None!
-    if N == D or (basis is None and strata_key is None):
+    if strata_key is None and (N == D or basis is None):
         st = compute_strata_sufficient_stats(
             Y, donor_idx, np.zeros(N, dtype=np.int64), K=1, D=D, backend=b, chunk_size=chunk_size,
         )
+        kap_dg_0 = None
+        if st.get("kappa_kg") is not None and st.get("depth_ratio_kd") is not None:
+            kap_dg_0 = np.maximum(1.0 + st["depth_ratio_kd"][0][:, None] * (st["kappa_kg"][0][None, :] - 1.0), 1.0)
         res = fit_isocline_atom(
             st["C"][0], st["L"][0], st["kappa"][0], st["rho"][0], st["psi_cell"][0],
-            X, X0, X1, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg,
+            X, X0, X1, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg, kappa_dg=kap_dg_0,
             lfc_threshold=float(lfc_threshold), run_shrink=True, warn_low_df=True, backend=b,
         )
         padj = _bh_tested_only(res["pval"], res["tested"])
@@ -666,8 +903,11 @@ def de(
         basis_used = f"strata:{strata_key}"
     else:
         if basis in ("auto", "within_donor_pca"):
-            Z = _auto_pca_embedding(Y, donor_idx, D, X1_donor=X1, max_comps=50, chunk_size=min(chunk_size, 2_048))
-            basis_used = "within_donor_pca"
+            return _run_state_geometry_de(
+                Y, donor_idx, D, X, X0, X1, coef_cols, gene_names, obs_names,
+                block_id, off_dg, wt_dg, float(lfc_threshold), bool(compute_stratum_shrink),
+                b, chunk_size, t0, X_raw=X_raw_d, L_raw=L_raw_d,
+            )
         elif basis in adata.obsm:
             Z = np.asarray(adata.obsm[basis], dtype=np.float64)
             if not np.all(np.isfinite(Z)):
@@ -692,8 +932,22 @@ def de(
         Y, donor_idx, strata, K=K, D=D, backend=b, chunk_size=chunk_size,
     )
     C_kdg = st_all["C"]
-    valid_strata, da_only_strata = classify_identifiable_strata(st_all["L"], X)
     L_kd, kappa_kd, rho_kd, psi_kg = st_all["L"], st_all["kappa"], st_all["rho"], st_all["psi_cell"]
+    valid_strata = np.zeros(K, dtype=bool)
+    da_only_strata = np.zeros(K, dtype=bool)
+    stratum_designs_sup: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for k_i in range(K):
+        has_k = L_kd[k_i] > 0.0
+        if not np.any(has_k):
+            continue
+        est_k = resolve_stratum_design(X_raw_d, L_raw_d, has_k, block_id=block_id, require_replication=False)
+        if est_k["supported"]:
+            valid_strata[k_i] = True
+            Xk = est_k["X_stratum"]
+            p0k = int(est_k["p0_stratum"])
+            stratum_designs_sup[k_i] = (Xk, Xk[:, :p0k], Xk[:, p0k:])
+        else:
+            da_only_strata[k_i] = True
     val_k = np.where(valid_strata)[0]
     Kv = len(val_k)
 
@@ -711,7 +965,7 @@ def de(
         evals_c, evecs_c = evals_c[order], evecs_c[:, order]
         lam_c = np.maximum(0.0, 1.0 - evals_c[1:])
         R_cand = min(int(np.sum(lam_c < 0.95)), 6)
-        while R_cand < len(lam_c) and R_cand < 12 and abs(float(lam_c[R_cand] - lam_c[R_cand - 1])) < 1e-3:
+        while R_cand > 0 and R_cand < len(lam_c) and R_cand < 12 and abs(float(lam_c[R_cand] - lam_c[R_cand - 1])) < 1e-3:
             R_cand += 1
         if R_cand > 0:
             pi_sm = L_kd[val_k].sum(axis=1)
@@ -791,9 +1045,13 @@ def de(
     am_single = None
 
     for i_m, k in enumerate(val_k):
+        X_k, X0_k, X1_k = stratum_designs_sup.get(int(k), (X, X0, X1))
+        kap_dg_s = None
+        if st_all.get("kappa_kg") is not None and st_all.get("depth_ratio_kd") is not None:
+            kap_dg_s = np.maximum(1.0 + st_all["depth_ratio_kd"][k][:, None] * (st_all["kappa_kg"][k][None, :] - 1.0), 1.0)
         am = fit_isocline_atom(
             C_kdg[k], L_kd[k], kappa_kd[k], rho_kd[k], psi_kg[k],
-            X, X0, X1, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg,
+            X_k, X0_k, X1_k, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg, kappa_dg=kap_dg_s,
             lfc_threshold=float(lfc_threshold),
             run_shrink=(compute_stratum_shrink or (Kv == 1)),
             warn_low_df=(Kv == 1),

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "isocline"
-version = "0.3.3"
+version = "0.6.0"
 description = "Zero-tuning donor-aware continuous single-cell and bulk differential expression"
 readme = "README.md"
 license = "MIT"
@@ -43,7 +43,7 @@ dependencies = [
 
 [project.optional-dependencies]
 gpu = ["torch>=2.1"]
-dev = ["pytest>=8.0", "anndata>=0.10", "h5py>=3.9"]
+dev = ["pytest>=8.0", "anndata>=0.10", "h5py>=3.9", "scikit-learn>=1.3"]
 
 [project.urls]
 Homepage = "https://github.com/openevidence/isocline"
@@ -62,7 +62,7 @@ isocline = ["_core_cpp.cpp"]
 [tool.cibuildwheel]
 build = "cp310-* cp311-* cp312-* cp313-*"
 skip = "*-musllinux_* *-win32 pp*"
-test-requires = ["pytest", "anndata"]
+test-requires = ["scikit-learn>=1.3", "pytest", "anndata"]
 test-command = "pytest {project}/tests/test_isocline.py"
 
 [tool.cibuildwheel.linux]

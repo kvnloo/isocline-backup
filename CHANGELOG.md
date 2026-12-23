@@ -2,6 +2,47 @@
 
 All notable changes to Isocline (`isocline`).
 
+## [0.6.0] - 2026-12-22
+
+Unified release directly over live `0.3.3` (`5e9b626f`) combining arm-blind cellular state geometry, exact unequal-depth Poisson noise modeling, runtime-dispatched AVX2/AVX-512 C++ kernels, exact multi-row contrast estimability, random-intercept identifiability guards, and translation-equivariant asymmetric effect-size shrinkage.
+
+### Key Fixes & Improvements
+- **Exact non-negative unequal-depth Poisson residual & EB Fano shrinkage:** Replaced constant-depth variance subtraction with exact per-cell library-share residual `sum_i (Y_ig - p_i C_kdg)^2` in both C++ Pass 2 and Python, cutting 5x depth Smart-seq2 false calls to 0.075 mean (37/40 zero, max 1; 0/40 `pval_global` failures) and 0/20 on balanced set B half splits (both `auto` and `strata_key`).
+- **Capped-window donor-replicated valley union:** Combined capped-`h` leave-one-donor-out pooled valley evidence (using the asymptotic large-`h` Uniform variance bound `3 / (80 * h)`, conservative for small `h`) with an exact 2nd-order-statistic donor-pair Bonferroni tail (`P_0(Z_(2) >= t) <= C(D_span, 2) * exp(-t^2)`), keeping continuous nulls at 0/240 across D = 6 to 1,000, recovering held-out Tabula Muris Senis pancreas 10x cell types (K=6, ARI 0.825 vs median 0.713 / K=12..47 in live v0.3.3 and 0.820 in unreleased v0.5.0; median 2v6 null cut 9.0 to 0.5, failing splits 23/28 to 14/28, while worst split is 251 vs 59 in v0.3.3 and 315 in unreleased v0.5.0), and keeping opposed-sign wrong-direction errors near zero at D >= 24 donors and >= 2.25 SD separation (1/480 on 8 seeds; 7..10/1,200 on 20 fresh cohorts at 2.5 SD; note 2.0 SD still fails at 298/480 for D = 24 vs 0 in v0.3.3, and D = 12 yields 95..384/2,400 across 40 fresh cohorts).
+- **Translation-equivariant shared-mode asymmetric ASH (`lfsr`):** Diagnosed with community contribution from `@birnayt` (openevidence/isocline#9), who identified the shifted-null collapse of `asymmetric_ash_shrink` and contributed log-space row-max stabilization. Isocline v0.6.0 pins the shared global null mode strictly from null-spike Student-t responsibilities (symmetrized Half-Sample Mode init) before 250-cycle projected SQUAREM with aligned Dirichlet M-step, eliminating shifted-null `lfsr` blowups (100% to 0.0% across 0.5 to 5.0 SE) and cutting aging-muscle per-stratum `lfsr < 0.05` calls from 13,318 of 13,319 tested genes (99.99%) to 30 while reducing peak Python memory 1.91x (36.3 to 19.0 MB).
+- **Random-intercept identifiability guard & Welch-Satterthwaite df:** Resolved the v0.3.3 `block="patient"` 1-pair plus singletons blowup by setting `rho = 0` (`df = Da - p`) inside the random-intercept solver whenever `df_within_raw < 1` (distinct from omitting `block=`) and computing exact contrast-subspace Welch-Satterthwaite effective df for `df_within_raw >= 1`. Cuts 1-pair + 20-singles (SD 1.0) bulk null calls from 0.47 (v0.3.3) to 0.15, 1-pair + 2-singles (SD 0.4) from 26.25 to 0.00, and single-cell `strata_key` 1-pair + 6-singles from 8/30 to 1/30 while preserving high-ICC null calibration (30.8 to 0.2) and paired power (note: extreme patient SD 1.5 with 1 pair + 12 singles still calls FPs in 33/40 runs, mean 2.95 vs 11.7 in v0.3.3).
+- **Exact multi-row contrast estimability & scale invariance:** Fixed `_exact_split_L` row normalization and `strata_key=` scale invariance so rescaled multi-row contrasts and covariate scalings from 1e-9 to 1e9 produce 0 p-value call flips; exact dyadic integer summation in `_weighted_median_perm_invariant` eliminates gene-order tie flips.
+- **NaN- & blank-safe `cell_isoclines()`:** Masked unsupported/NaN source strata before Laplace-Beltrami diffusion and mapped filtered all-zero blank cells (`strata == -1`) to `NaN` in dense output (with explicit masked expansion documented for `compact=True`).
+- **Speed, memory & atlas scaling:** Runtime AVX2/AVX-512 dispatch inside pairwise gauge estimation (0 bit differences vs scalar), fused CSR passes, and an O(Da * G) leave-one-donor-out star gauge above 32 donors speed up real scRNA-seq cohorts 1.61x to 15.97x over v0.3.3 (17.78x on simulated muscat; core evaluation pack 6.27x; standalone disk-backed Kong h5ad 5.36x at 1,428 vs 2,736 MB), speed up 1M-2M fixtures 4.96x to 10.61x over live v0.3.3 (2M struct 232.24 to 21.89 s at 10.25 to 9.55 GB; 1M/2M Fixture 1 106.96/200.78 to 21.56/35.32 s while recovering K=8 vs K=1 collapse in v0.3.3; 1M Fixture 2 RAM 6.55 to 6.35 GB vs live v0.3.3 and 20.4 to 6.35 GB vs unreleased v0.5.0).
+
+### Tradeoffs & Disclosed Limitations
+- **muscat p_type=0.20 DB recall:** Unsplit exact K=3 (ARI 1.0000) cuts FDP from 0.0146 to 0.0000 and raises AUPRC (0.9156 to 0.9405) and AUCC@200 (0.9984 to 1.0000), while lowering DB recall from 0.4364 to 0.1818 (legacy p_type=0 DB rises 0.4727 to 0.5636).
+- **Pancreas 2v6 tail vs live v0.3.3:** Across 28 2v6 null splits of TMS pancreas 10x, median false calls drop 9.0 to 0.5 and failing splits drop 23/28 to 14/28, while mean (14.46 to 21.93) and worst split (59 to 251) rise above v0.3.3 (still below unreleased v0.5.0's 315).
+- **Unconstrained aging-muscle splits & stromal tails:** Across 200 unconstrained aging-muscle donor splits, mean calls rise from 0.375 (max 9) to 7.94 (max 401), reflecting recovered aging biology plus occasional non-age-imbalanced splits. Across 12 seeds of Kong 5x depth x missing stromal cells, zero-FP seeds rise 0/12 to 6/12 and mean drops 317.7 to 312.6, with 1 large fresh-seed tail (3105 FPs; other non-zero fresh seeds are 1, 9, and 27).
+- **Synthetic overlapping diffuse/tight clouds:** Diffuse-vs-tight null mean is 7.2 (first 10 seeds 10.1 vs 0.1 in v0.3.3); opposed-sign wrong-direction calls stay near zero at D >= 24 and >= 2.25 SD separation (1/480 on 8 seeds; 7..10/1,200 on 20 fresh cohorts at 2.5 SD), while 2.0 SD still fails (298/480 at D = 24 vs 0 in v0.3.3) and at D = 12 fresh cohorts can stop at K = 2 (95/2,400 at 1,500 UMI, 384/2,400 at 2,000 UMI).
+- **ASH runtime & >50% shift scope:** 250-cycle projected SQUAREM takes ~1.52 s on 22,146 genes (vs ~1.00 s for unconverged 400-step EM) while halving peak memory; assumes the largest group of genes is null (>50% identical +4 SE shift lowers recall to ~0.014).
+- **Megascale runtime/RAM tradeoffs:** Against live v0.3.3, 1M Fixture 2 is slightly slower (166.42 to 185.03 s, RAM improved 6.55 to 6.35 GB), and 16-core 500k D=200 K=40 / 1M D=100 K=30 use more time and RAM (52.16 to 107.05 s / 4.13 to 10.09 GB; 105.78 to 125.54 s / 5.98 to 11.31 GB) because v0.3.3 collapsed both to K=1 (ARI 0.0) while v0.6.0 recovers all K=40/30 states (ARI 1.0000); against unreleased v0.5.0, exact unequal-depth Pass 2 adds 2 to 17 s while cutting 1M Fixture 2 RAM by 14.0 GB and 1M D=100 K=30 RAM by 2.09 GB.
+
+<details>
+<summary>Open Empirical Constants Inventory (0.5x / 1x / 2x Sensitivity Audit)</summary>
+
+| Constant | Location | Value | Sensitivity Sweep (TMS aging / Kong CD6) | Status |
+|---|---|---:|---|---|
+| Count-weight regularization | `src/isocline/math_core.py:1228,1292,1649,1750` | 25.0 | 12.5/25/50: TMS 367/205/106, CD6 292/223/185 | Open empirical |
+| Variance-trend trim | `src/isocline/math_core.py:819` | (0.10, 0.90) | 0.05/0.10/0.20: TMS 150/205/419, CD6 202/223/252 | Open empirical |
+| EB Fano prior df `d0` | `src/isocline/math_core.py:666` | 2.0 | 1/2/4: TMS 229/205/166, CD6 223/223/225; nulls flat | Open empirical |
+| EB Fano occupancy scale `c` | `src/isocline/math_core.py:662` | 1.0 | 0.5/1/2: TMS 183/205/217, CD6 223/223/223 | Open empirical |
+| ASH null Dirichlet weight | `src/isocline/math_core.py:1535,1541` | 10.0 | 0/5/10/20: 0% shifted null; 30% +4SE FDP 6.0 to 1.2% | Open empirical |
+| Molecule shrinkage weight | `src/isocline/math_core.py:709` | 10.0 | 5/10/20: TMS 205/205/199 (flat) | Harmless flat |
+| Explicit-`basis` Ashman cutoff | `src/isocline/manifold.py:234,394,461,572` | 6.0 | Explicit-`basis` only (not default `basis="auto"`) | Open (v0.7.0) |
+| Explicit-`basis` axis trim | `src/isocline/manifold.py:175,335` | 0.25 | Explicit-`basis` only (`min(0.01, 0.25*min_leaf/n)`) | Open (v0.7.0) |
+| Explicit-`basis` max strata | `src/isocline/manifold.py:260` | 128 | Explicit-`basis` cap | Open (v0.7.0) |
+| Explicit-`basis` eigengap | `src/isocline/api.py:979` | 1e-2 | Explicit-`basis` spectral component guard | Open (v0.7.0) |
+| Uniform-null `Var(R^2)` bound | `src/isocline/state_geometry.py:776`, `_core_cpp.cpp:2565` | 3/(80*h) | Asymptotic large-h Uniform variance bound (conservative for small h) | Derived asymptotic |
+
+</details>
+
+---
 
 ## v0.3.3 — 2026-12-20
 

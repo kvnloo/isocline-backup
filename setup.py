@@ -41,6 +41,8 @@ class OptionalBuildExt(build_ext):
                 ext.extra_link_args = []
             else:
                 args = ["-O3", "-std=c++17", "-fPIC"]
+                if self._supports_flag(self.compiler, "-fno-math-errno"):
+                    args.append("-fno-math-errno")
                 links = []
                 if sys.platform != "darwin" and self._supports_flag(self.compiler, "-fopenmp"):
                     args.append("-fopenmp")

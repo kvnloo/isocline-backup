@@ -66,6 +66,43 @@ def _configure_c_abi(lib):
         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
         c_dp, c_dp, c_dp, c_dp, c_dp, c_i32p, c_dp, c_dp,
     ]
+    lib.csr_matvec_c.argtypes = [
+        ctypes.c_int64, c_i64p, c_i32p, c_dp, c_dp, c_dp,
+    ]
+    c_f32p = ctypes.POINTER(ctypes.c_float)
+    for fn_name, idx_p, dt_p in (
+        ("csr_donor_moments_f32_i32_c", c_i32p, c_f32p),
+        ("csr_donor_moments_f64_i32_c", c_i32p, c_dp),
+        ("csr_donor_moments_f32_i64_c", c_i64p, c_f32p),
+        ("csr_donor_moments_f64_i64_c", c_i64p, c_dp),
+    ):
+        getattr(lib, fn_name).argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, c_i64p, idx_p, dt_p,
+            c_i32p, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        ]
+    for fn_name, idx_p, dt_p in (
+        ("csr_scaled_ata_f32_i32_c", c_i32p, c_f32p),
+        ("csr_scaled_ata_f64_i32_c", c_i32p, c_dp),
+        ("csr_scaled_ata_f32_i64_c", c_i64p, c_f32p),
+        ("csr_scaled_ata_f64_i64_c", c_i64p, c_dp),
+    ):
+        getattr(lib, fn_name).argtypes = [
+            ctypes.c_int64, ctypes.c_int64, c_i64p, idx_p, dt_p, c_dp, c_dp, c_dp, c_dp,
+        ]
+    for fn_name, idx_p, dt_p in (
+        ("csr_scaled_proj_dense_f32_i32_c", c_i32p, c_f32p),
+        ("csr_scaled_proj_dense_f64_i32_c", c_i32p, c_dp),
+        ("csr_scaled_proj_dense_f32_i64_c", c_i64p, c_f32p),
+        ("csr_scaled_proj_dense_f64_i64_c", c_i64p, c_dp),
+    ):
+        getattr(lib, fn_name).argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, c_i64p, idx_p, dt_p,
+            c_dp, c_dp, c_dp, c_dp,
+        ]
+    lib.proposals_search_batch_c.argtypes = [
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        c_dp, c_dp, c_i64p, ctypes.c_double, ctypes.c_int64, c_dp, c_i64p, c_i64p, c_u8p,
+    ]
     lib.accumulate_csr_chunk_c.argtypes = [
         ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
         ctypes.c_int, ctypes.c_int,
@@ -77,8 +114,35 @@ def _configure_c_abi(lib):
         ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
         ctypes.c_int, ctypes.c_int,
         c_vp, c_vp, c_i64p, c_i32p, c_i32p, c_dp,
-        c_dp, c_dp, c_dp, c_i64p, c_dp,
+        c_dp, c_dp, c_dp, c_i64p, c_dp, c_i64p,
     ]
+    for fn_name, idx_p, dt_p in (
+        ("csr_scaled_ata_block_f32_i32_c", c_i32p, c_f32p),
+        ("csr_scaled_ata_block_f64_i32_c", c_i32p, c_dp),
+        ("csr_scaled_ata_block_f32_i64_c", c_i64p, c_f32p),
+        ("csr_scaled_ata_block_f64_i64_c", c_i64p, c_dp),
+    ):
+        getattr(lib, fn_name).argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, c_i64p, idx_p, dt_p,
+            c_dp, c_dp, c_dp, c_dp,
+        ]
+    for fn_name, idx_p, dt_p in (
+        ("csr_shot_var_batch_f32_i32_c", c_i32p, c_f32p),
+        ("csr_shot_var_batch_f64_i32_c", c_i32p, c_dp),
+        ("csr_shot_var_batch_f32_i64_c", c_i64p, c_f32p),
+        ("csr_shot_var_batch_f64_i64_c", c_i64p, c_dp),
+    ):
+        getattr(lib, fn_name).argtypes = [
+            ctypes.c_int64, ctypes.c_int64, c_i64p, idx_p, dt_p,
+            c_i64p, c_dp, c_dp, c_dp,
+        ]
+    lib.csr_forensic_amp_stats_c.argtypes = [
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_double,
+        ctypes.c_int, ctypes.c_int,
+        c_vp, c_vp, c_i64p, c_i32p,
+        c_dp, c_i64p, c_i64p, c_i64p, c_dp, c_dp, c_dp,
+    ]
+    lib.radix_argsort_f64_c.argtypes = [ctypes.c_int64, c_dp, c_i64p]
     return lib
 
 
@@ -1027,6 +1091,7 @@ def accumulate_psi_chunk(
     C_in: np.ndarray, L_in: np.ndarray, S2_in: np.ndarray, cnt_in: np.ndarray,
     num_psi_out: np.ndarray,
     backend: str = "auto",
+    occ_out: np.ndarray | None = None,
 ):
     """Zero-copy Pass-2 streaming psi_cell accumulator (directly into (K, G) — never allocates (K, D, G) Q or CYe!)."""
     b = resolve_backend(backend)
@@ -1049,6 +1114,7 @@ def accumulate_psi_chunk(
             e_c.ctypes.data_as(c_dp),
             C_in.ctypes.data_as(c_dp), L_in.ctypes.data_as(c_dp), S2_in.ctypes.data_as(c_dp),
             cnt_in.ctypes.data_as(c_i64p), num_psi_out.ctypes.data_as(c_dp),
+            occ_out.ctypes.data_as(c_i64p) if occ_out is not None else ctypes.POINTER(ctypes.c_int64)(),
         )
         return
 
@@ -1060,6 +1126,10 @@ def accumulate_psi_chunk(
     Q_c = (M_ind @ Y_sq).toarray().reshape(K, D, G)
     M_ell = sp.csr_matrix((ell_chunk, (bucket, np.arange(n_c))), shape=(KD, n_c))
     CYe_c = (M_ell @ Y_csr).toarray().reshape(K, D, G)
+    Y_pos = None
+    if occ_out is not None:
+        Y_pos = sp.csr_matrix(((Y_csr.data > 0).astype(np.float64), Y_csr.indices, Y_csr.indptr), shape=Y_csr.shape)
+        Occ_c = (M_ind @ Y_pos).toarray().reshape(K, D, G)
     for k in range(K):
         for d in range(D):
             Ld = L_in[k, d]
@@ -1068,3 +1138,235 @@ def accumulate_psi_chunk(
                 continue
             lam = C_in[k, d] / Ld
             num_psi_out[k] += Q_c[k, d] - 2.0 * lam * CYe_c[k, d]
+            if occ_out is not None:
+                occ_out[k] += np.rint(Occ_c[k, d]).astype(np.int64)
+
+
+def csr_matvec_cpp(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, x: np.ndarray) -> np.ndarray | None:
+    lib = _load_cpp_lib()
+    if lib is None:
+        return None
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    ip = np.ascontiguousarray(indptr, dtype=np.int64)
+    ix = np.ascontiguousarray(indices, dtype=np.int32)
+    da = np.ascontiguousarray(data, dtype=np.float64)
+    xc = np.ascontiguousarray(x, dtype=np.float64)
+    n_rows = len(ip) - 1
+    out = np.empty(n_rows, dtype=np.float64)
+    lib.csr_matvec_c(n_rows, ip.ctypes.data_as(c_i64p), ix.ctypes.data_as(c_i32p), da.ctypes.data_as(c_dp), xc.ctypes.data_as(c_dp), out.ctypes.data_as(c_dp))
+    return out
+
+
+def proposals_search_batch_cpp(F: np.ndarray, U_init: np.ndarray, d: np.ndarray, D_max: int, unimodal_denom: float = 9.0, max_iter: int = 64):
+    lib = _load_cpp_lib()
+    if lib is None:
+        return None
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_u8p = ctypes.POINTER(ctypes.c_uint8)
+    n, r_F = F.shape
+    n_dirs = U_init.shape[0]
+    Fc = np.ascontiguousarray(F, dtype=np.float64)
+    Uc = np.ascontiguousarray(U_init, dtype=np.float64)
+    dc = np.ascontiguousarray(d, dtype=np.int64)
+    sc = np.empty(n_dirs, dtype=np.float64)
+    ho = np.empty(n_dirs, dtype=np.int64)
+    sz = np.empty(n_dirs, dtype=np.int64)
+    lb = np.empty((n_dirs, n), dtype=np.uint8)
+    lib.proposals_search_batch_c(n, r_F, n_dirs, D_max, Fc.ctypes.data_as(c_dp), Uc.ctypes.data_as(c_dp), dc.ctypes.data_as(c_i64p), float(unimodal_denom), int(max_iter), sc.ctypes.data_as(c_dp), ho.ctypes.data_as(c_i64p), sz.ctypes.data_as(c_i64p), lb.ctypes.data_as(c_u8p))
+    return sc, ho, sz, lb
+
+
+def csr_donor_moments_zero_copy_cpp(Y, d_map_row, inv_L, w_row, wt_row, D_act: int):
+    """Zero-copy C++17+OpenMP donor-level moments for float32/float64/int CSR (int32 or int64 indices)."""
+    import scipy.sparse as sp
+    lib = _load_cpp_lib()
+    if lib is None or not (sp.isspmatrix_csr(Y) or isinstance(Y, sp.csr_array)):
+        return None
+    if Y.indices.dtype not in (np.int32, np.int64):
+        return None
+    is_i64 = (Y.indices.dtype == np.int64)
+    idx_dt = np.int64 if is_i64 else np.int32
+    idx_pt = ctypes.POINTER(ctypes.c_int64 if is_i64 else ctypes.c_int32)
+    idx_tag = "i64" if is_i64 else "i32"
+    raw_data = Y.data
+    if raw_data.dtype == np.float32:
+        data = np.ascontiguousarray(raw_data, dtype=np.float32)
+        is_f32 = True
+    elif raw_data.dtype == np.float64:
+        data = np.ascontiguousarray(raw_data, dtype=np.float64)
+        is_f32 = False
+    else:
+        data = np.ascontiguousarray(raw_data, dtype=np.float64)
+        is_f32 = False
+    n_rows, n_cols = int(Y.shape[0]), int(Y.shape[1])
+    indptr = np.ascontiguousarray(Y.indptr, dtype=np.int64)
+    indices = np.ascontiguousarray(Y.indices, dtype=idx_dt)
+    d_map = np.ascontiguousarray(d_map_row, dtype=np.int32)
+    inv_L_c = np.ascontiguousarray(inv_L, dtype=np.float64)
+    w_c = np.ascontiguousarray(w_row, dtype=np.float64)
+    wt_c = np.ascontiguousarray(wt_row, dtype=np.float64)
+    mu = np.zeros((int(D_act), n_cols), dtype=np.float64)
+    sq_w = np.zeros((int(D_act), n_cols), dtype=np.float64)
+    sq_wt = np.zeros((int(D_act), n_cols), dtype=np.float64)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    dt_p = ctypes.POINTER(ctypes.c_float) if is_f32 else c_dp
+    fn = getattr(lib, f"csr_donor_moments_{'f32' if is_f32 else 'f64'}_{idx_tag}_c")
+    fn(
+        n_rows, n_cols, int(D_act),
+        indptr.ctypes.data_as(c_i64p), indices.ctypes.data_as(idx_pt), data.ctypes.data_as(dt_p),
+        d_map.ctypes.data_as(c_i32p), inv_L_c.ctypes.data_as(c_dp), w_c.ctypes.data_as(c_dp), wt_c.ctypes.data_as(c_dp),
+        mu.ctypes.data_as(c_dp), sq_w.ctypes.data_as(c_dp), sq_wt.ctypes.data_as(c_dp),
+    )
+    return mu, sq_w, sq_wt, (indptr, indices, data, is_f32, is_i64, n_rows, n_cols)
+
+
+def csr_scaled_ata_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bool, n_rows: int, n_cols: int, wt_sqrt_row, m_vec, work_buf=None):
+    """Zero-copy deterministic 64-block OpenMP (D_w X)^T (D_w X m) reusing work_buf across matvecs."""
+    lib = _load_cpp_lib()
+    m_c = np.ascontiguousarray(m_vec, dtype=np.float64)
+    ata = np.empty(n_cols, dtype=np.float64)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    idx_pt = ctypes.POINTER(ctypes.c_int64 if is_i64 else ctypes.c_int32)
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    dt_p = ctypes.POINTER(ctypes.c_float) if is_f32 else c_dp
+    wb_ptr = work_buf.ctypes.data_as(c_dp) if work_buf is not None else ctypes.cast(0, c_dp)
+    fn = getattr(lib, f"csr_scaled_ata_{'f32' if is_f32 else 'f64'}_{'i64' if is_i64 else 'i32'}_c")
+    fn(
+        n_rows, n_cols,
+        indptr.ctypes.data_as(c_i64p), indices.ctypes.data_as(idx_pt), data.ctypes.data_as(dt_p),
+        wt_sqrt_row.ctypes.data_as(c_dp), m_c.ctypes.data_as(c_dp), ata.ctypes.data_as(c_dp), wb_ptr,
+    )
+    return ata
+
+
+def csr_scaled_proj_dense_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bool, n_rows: int, n_cols: int, inv_L, V_sc, shift_mu):
+    """Zero-copy OpenMP Z = (Y / L) @ V_sc - shift_mu (bit-exact across 1/4/8 threads, f32/f64 x i32/i64)."""
+    lib = _load_cpp_lib()
+    V_c = np.ascontiguousarray(V_sc, dtype=np.float64)
+    sm_c = np.ascontiguousarray(shift_mu, dtype=np.float64)
+    inv_c = np.ascontiguousarray(inv_L, dtype=np.float64)
+    r_dim = int(V_c.shape[1])
+    Z_out = np.empty((n_rows, r_dim), dtype=np.float64)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    idx_pt = ctypes.POINTER(ctypes.c_int64 if is_i64 else ctypes.c_int32)
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    dt_p = ctypes.POINTER(ctypes.c_float) if is_f32 else c_dp
+    fn = getattr(lib, f"csr_scaled_proj_dense_{'f32' if is_f32 else 'f64'}_{'i64' if is_i64 else 'i32'}_c")
+    fn(
+        n_rows, n_cols, r_dim,
+        indptr.ctypes.data_as(c_i64p), indices.ctypes.data_as(idx_pt), data.ctypes.data_as(dt_p),
+        inv_c.ctypes.data_as(c_dp), V_c.ctypes.data_as(c_dp), sm_c.ctypes.data_as(c_dp), Z_out.ctypes.data_as(c_dp),
+    )
+    return Z_out
+
+def csr_scaled_ata_block_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bool, n_rows: int, n_cols: int, wt_sqrt_row, M_mat, work_buf=None):
+    """Zero-copy deterministic 64-block OpenMP multi-RHS (D_w X)^T (D_w X M) reading CSR once per B columns."""
+    lib = _load_cpp_lib()
+    M_c = np.ascontiguousarray(M_mat, dtype=np.float64)
+    B = int(M_c.shape[1])
+    ata = np.empty((n_cols, B), dtype=np.float64)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    idx_pt = ctypes.POINTER(ctypes.c_int64 if is_i64 else ctypes.c_int32)
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    dt_p = ctypes.POINTER(ctypes.c_float) if is_f32 else c_dp
+    wb_ptr = work_buf.ctypes.data_as(c_dp) if work_buf is not None else ctypes.cast(0, c_dp)
+    fn = getattr(lib, f"csr_scaled_ata_block_{'f32' if is_f32 else 'f64'}_{'i64' if is_i64 else 'i32'}_c")
+    fn(
+        n_rows, n_cols, B,
+        indptr.ctypes.data_as(c_i64p), indices.ctypes.data_as(idx_pt), data.ctypes.data_as(dt_p),
+        wt_sqrt_row.ctypes.data_as(c_dp), M_c.ctypes.data_as(c_dp), ata.ctypes.data_as(c_dp), wb_ptr,
+    )
+    return ata
+
+
+def csr_shot_var_batch_zero_copy_cpp(Y_csr, idx_rows, L_sub, A2_mat):
+    """Zero-copy C++17+OpenMP s2_shot(r, m) = (X[row_r] @ A2[:, m]) / L_sub[r]^2 (f32/f64/int x i32/i64)."""
+    import scipy.sparse as sp
+    lib = _load_cpp_lib()
+    if lib is None or not (sp.isspmatrix_csr(Y_csr) or isinstance(Y_csr, sp.csr_array)):
+        return None
+    if Y_csr.indices.dtype not in (np.int32, np.int64):
+        return None
+    is_i64 = (Y_csr.indices.dtype == np.int64)
+    idx_dt = np.int64 if is_i64 else np.int32
+    idx_pt = ctypes.POINTER(ctypes.c_int64 if is_i64 else ctypes.c_int32)
+    raw_data = Y_csr.data
+    if raw_data.dtype == np.float32:
+        data = np.ascontiguousarray(raw_data, dtype=np.float32)
+        is_f32 = True
+    else:
+        data = np.ascontiguousarray(raw_data, dtype=np.float64)
+        is_f32 = False
+    indptr = np.ascontiguousarray(Y_csr.indptr, dtype=np.int64)
+    indices = np.ascontiguousarray(Y_csr.indices, dtype=idx_dt)
+    A2_c = np.ascontiguousarray(A2_mat, dtype=np.float64)
+    L_c = np.ascontiguousarray(L_sub, dtype=np.float64)
+    M = int(A2_c.shape[1])
+    if idx_rows is not None:
+        idx_c = np.ascontiguousarray(idx_rows, dtype=np.int64)
+        n_out = int(len(idx_c))
+        idx_ptr = idx_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+    else:
+        n_out = int(Y_csr.shape[0])
+        idx_ptr = ctypes.cast(0, ctypes.POINTER(ctypes.c_int64))
+    out = np.empty((n_out, M), dtype=np.float64)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    dt_p = ctypes.POINTER(ctypes.c_float) if is_f32 else c_dp
+    fn = getattr(lib, f"csr_shot_var_batch_{'f32' if is_f32 else 'f64'}_{'i64' if is_i64 else 'i32'}_c")
+    fn(
+        n_out, M,
+        indptr.ctypes.data_as(c_i64p), indices.ctypes.data_as(idx_pt), data.ctypes.data_as(dt_p),
+        idx_ptr, L_c.ctypes.data_as(c_dp), A2_c.ctypes.data_as(c_dp), out.ctypes.data_as(c_dp),
+    )
+    return out
+
+
+def csr_forensic_amp_stats_cpp(
+    Y_csr, donor_chunk: np.ndarray, D: int, G: int, validate_counts: bool,
+    g_s2_amp: np.ndarray, g_nnz_amp: np.ndarray,
+    d_ni_cnt: np.ndarray, d_ck_cnt: np.ndarray, d_max_val: np.ndarray,
+    max_val_seen: float, min_pos_seen: float,
+):
+    """Single-pass zero-copy OpenMP forensic + g_s2_amp + g_nnz_amp accumulator (returns (ok, max_val, min_pos))."""
+    lib = _load_cpp_lib()
+    if lib is None:
+        return False, max_val_seen, min_pos_seen
+    td, data_c = _dtype_code_data(Y_csr.data)
+    ti, idx_c = _dtype_code_idx(Y_csr.indices)
+    ptr_c = np.ascontiguousarray(Y_csr.indptr, dtype=np.int64)
+    d_c = np.ascontiguousarray(donor_chunk, dtype=np.int32)
+    tol_s = 1e-4 if Y_csr.data.dtype.itemsize <= 4 else 1e-5
+    mv = ctypes.c_double(float(max_val_seen))
+    mp = ctypes.c_double(float(min_pos_seen))
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    lib.csr_forensic_amp_stats_c(
+        int(Y_csr.shape[0]), int(G), int(D), 1 if validate_counts else 0, float(tol_s),
+        td, ti,
+        ctypes.c_void_p(data_c.ctypes.data), ctypes.c_void_p(idx_c.ctypes.data),
+        ptr_c.ctypes.data_as(c_i64p), d_c.ctypes.data_as(c_i32p),
+        g_s2_amp.ctypes.data_as(c_dp), g_nnz_amp.ctypes.data_as(c_i64p),
+        d_ni_cnt.ctypes.data_as(c_i64p), d_ck_cnt.ctypes.data_as(c_i64p), d_max_val.ctypes.data_as(c_dp),
+        ctypes.byref(mv), ctypes.byref(mp),
+    )
+    return True, float(mv.value), float(mp.value)
+
+def cut_1d_em_cpp(x_sorted: np.ndarray, s2_sorted: np.ndarray | None, t_ward: int, max_iter: int = 200) -> int | None:
+    lib = _load_cpp_lib()
+    if lib is None or not hasattr(lib, "cut_1d_em_c"):
+        return None
+    xs = np.ascontiguousarray(x_sorted, dtype=np.float64)
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    if s2_sorted is not None:
+        s2 = np.ascontiguousarray(s2_sorted, dtype=np.float64)
+        s2_ptr = s2.ctypes.data_as(c_dp)
+    else:
+        s2_ptr = ctypes.cast(0, c_dp)
+    return int(lib.cut_1d_em_c(len(xs), xs.ctypes.data_as(c_dp), s2_ptr, int(t_ward), int(max_iter)))

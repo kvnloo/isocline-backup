@@ -5,7 +5,7 @@ import numpy as np
 import scipy.sparse as sp
 
 
-def _is_identifiable_donor_counts(d_counts: np.ndarray, X: np.ndarray, p0: int | None = None) -> bool:
+def _is_identifiable_donor_counts(d_counts: np.ndarray, X: np.ndarray, p0: int | None = None, block_id: np.ndarray | None = None) -> bool:
     """Return True iff active donors (count > 0) have full design rank, >= 1 residual df,
     and no donor is fitted exactly (h_full >= 1 - 1e-6) while contributing to the contrast
     (h_full - h_nuisance > 1e-6).
@@ -18,20 +18,40 @@ def _is_identifiable_donor_counts(d_counts: np.ndarray, X: np.ndarray, p0: int |
     p = X.shape[1]
     if int(np.sum(pres)) <= p:
         return False
-    Xp = X[pres]
-    u, s, _ = np.linalg.svd(Xp, full_matrices=False)
+    Xp = np.asarray(X[pres], dtype=np.float64)
+    cmax = np.max(np.abs(Xp), axis=0)
+    if np.any(cmax <= 0.0):
+        return False
+    Xp_u = Xp / cmax[None, :]
+    Xp_u = Xp_u / np.maximum(np.linalg.norm(Xp_u, axis=0, keepdims=True), 1e-300)
+    u, s, _ = np.linalg.svd(Xp_u, full_matrices=False)
     if len(s) < p or float(s[p - 1]) <= 1e-8 * max(float(s[0]), 1e-12):
         return False
     h_full = np.sum(u[:, :p] ** 2, axis=1)
     p0_eff = (p - 1) if (p0 is None and p > 1) else (0 if p0 is None else int(p0))
     if p0_eff > 0:
-        u0, s0, _ = np.linalg.svd(Xp[:, :p0_eff], full_matrices=False)
+        u0, s0, _ = np.linalg.svd(Xp_u[:, :p0_eff], full_matrices=False)
         r0 = int(np.sum(s0 > 1e-8 * max(float(s0[0]), 1e-12)))
         h_nuis = np.sum(u0[:, :r0] ** 2, axis=1) if r0 > 0 else np.zeros_like(h_full)
     else:
         h_nuis = np.zeros_like(h_full)
     contrast_singleton = (h_full >= 1.0 - 1e-6) & ((h_full - h_nuis) > 1e-6)
-    return not bool(np.any(contrast_singleton))
+    if bool(np.any(contrast_singleton)):
+        return False
+    if block_id is not None:
+        _, b_act = np.unique(block_id[pres], return_inverse=True)
+        B_act = int(b_act.max()) + 1
+        if B_act < int(np.sum(pres)):
+            m_b = np.bincount(b_act, minlength=B_act).astype(np.float64)
+            Xb_mean = np.zeros((B_act, p), dtype=np.float64)
+            np.add.at(Xb_mean, b_act, Xp_u)
+            Xb_mean /= np.maximum(m_b[:, None], 1.0)
+            col_sl = slice(p0_eff, p) if p0_eff < p else slice(0, p)
+            Xc_within = Xp_u[:, col_sl] - Xb_mean[b_act, col_sl]
+            has_within = bool(Xc_within.size > 0 and np.max(np.abs(Xc_within)) > 1e-10 * max(float(np.max(np.abs(Xp_u[:, col_sl]))), 1e-12))
+            if not has_within and B_act <= p:
+                return False
+    return True
 
 
 def _trimmed_within_donor_axes(
@@ -165,6 +185,8 @@ def _split_stratum_principal_axis(
         t_c = t - float(np.mean(t))
         # Rotation- & permutation-invariant sign canonicalization via third central moment
         skew = float(np.sum(t_c ** 3))
+        if abs(skew) <= 1e-12 * max(float(np.sum(np.abs(t_c) ** 3)), 1.0):
+            skew = float(np.sum(t_c ** 5))
         if skew < -1e-12:
             t_c = -t_c
         ord_t = np.argsort(t_c, kind="mergesort")
@@ -219,7 +241,12 @@ def _split_stratum_principal_axis(
             s_r = s_r[ok_cut]
 
         scores = (s_l * s_l) / n0_v + (s_r * s_r) / n1_v
-        j_best = int(np.argmax(scores))
+        sc_max = float(np.max(scores))
+        tied = np.where(scores >= sc_max * (1.0 - 1e-12))[0]
+        if len(tied) > 1:
+            j_best = int(tied[np.argmin(np.abs(cs_v[tied].astype(np.float64) - 0.5 * n))])
+        else:
+            j_best = int(tied[0])
         sc_best = float(scores[j_best])
         if sc_best > best_score:
             best_score = sc_best
@@ -312,9 +339,20 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
             for ax_i in range(axes.shape[1]):
                 v = axes[:, ax_i]
                 t_fit = Z_fit @ v
+                t_fit_c = t_fit - float(np.mean(t_fit))
+                skew_fit = float(np.sum(t_fit_c ** 3))
+                if abs(skew_fit) <= 1e-12 * max(float(np.sum(np.abs(t_fit_c) ** 3)), 1.0):
+                    skew_fit = float(np.sum(t_fit_c ** 5))
+                if skew_fit < -1e-12:
+                    v = -v
+                    t_fit = -t_fit
+                    t_fit_c = -t_fit_c
                 q_lo, q_hi = float(np.quantile(t_fit, 0.001)), float(np.quantile(t_fit, 0.999))
                 if q_hi <= q_lo + 1e-12:
                     continue
+                if abs(skew_fit) <= 1e-12:
+                    q_sym = max(abs(q_lo), abs(q_hi))
+                    q_lo, q_hi = -q_sym, q_sym
                 n_bins = 1024
                 edges = np.linspace(q_lo, q_hi, n_bins + 1)
                 h_cnt = np.zeros(n_bins, dtype=np.int64)
@@ -359,8 +397,8 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
                         continue
                     sl = float(s_l[bb])
                     sc = (sl * sl) / nl + (sl * sl) / nr
-                    if sc > best_sc:
-                        best_sc = sc
+                    if sc > best_sc * (1.0 + 1e-12) or (abs(sc - best_sc) <= 1e-12 * max(best_sc, 1.0) and best_b >= 0 and abs(nl - 0.5 * n_k) < abs(int(c_l[best_b]) - 0.5 * n_k)):
+                        best_sc = max(best_sc, sc)
                         best_b = bb
                 if best_b >= 0:
                     cut_val = float(edges[best_b + 1])
@@ -600,32 +638,12 @@ def classify_identifiable_strata(L_kd: np.ndarray, X: np.ndarray):
         n_pres = int(np.sum(present))
         if n_pres == 0:
             continue
-        if n_pres <= p or np.linalg.matrix_rank(X[present]) < p:
+        from .math_core import _colnorm_matrix_rank
+        if n_pres <= p or _colnorm_matrix_rank(X[present]) < p:
             da_only_strata[k] = True
         else:
             valid_strata[k] = True
     return valid_strata, da_only_strata
-
-
-def compute_overlap_reference_measure(L_kd: np.ndarray, valid_strata: np.ndarray) -> np.ndarray:
-    """Single continuous harmonic-mean donor-overlap reference measure pi_k across identifiable strata:
-      pi_k proportional to 1 / mean_d (1 / (f_{k,d} + eps)), smoothly vanishing when any donor lacks the stratum.
-    """
-    K, D = L_kd.shape
-    L_tot_d = np.maximum(L_kd.sum(axis=0), 1e-12)
-    frac_kd = L_kd / L_tot_d[None, :]
-    pi_k = np.zeros(K, dtype=np.float64)
-    val_idx = np.where(valid_strata)[0]
-    if len(val_idx) == 0:
-        return pi_k
-    # Exact harmonic mean of donor fractions: smoothly vanishes whenever any donor lacks the stratum,
-    # keeping full weight on shared-support strata with zero 75%/50% hard cutoffs or 3-tier fallbacks!
-    eps = 1e-4 / max(K, 1)
-    pi_k[val_idx] = 1.0 / np.mean(1.0 / (np.maximum(frac_kd[val_idx], 0.0) + eps), axis=1)
-    s = float(pi_k.sum())
-    if s > 1e-12:
-        pi_k /= s
-    return pi_k
 
 
 def combine_weighted_simes(p_mg: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
@@ -644,6 +662,34 @@ def combine_weighted_simes(p_mg: np.ndarray, weights: np.ndarray | None = None) 
     return np.clip(np.min(p_srt / np.maximum(w_cum, 1e-12), axis=0), 0.0, 1.0)
 
 
+def _diffuse_stratum_fields(
+    stratum_vals: np.ndarray,
+    valid_strata: np.ndarray | None,
+    K_coarse: np.ndarray | None = None,
+    n_smooth: int = 2,
+) -> np.ndarray:
+    """NaN-safe Laplace-Beltrami stratum-graph diffusion over supported strata.
+
+    Zeroes out unsupported or non-finite source entries before matrix multiplication so IEEE-754
+    `NaN * 0` never contaminates valid strata, then restores unsupported destination strata to `NaN`.
+    """
+    vals = np.asarray(stratum_vals, dtype=np.float64)
+    K = vals.shape[0]
+    valid_b = np.ones(K, dtype=bool) if valid_strata is None else np.asarray(valid_strata, dtype=bool)
+    fin_src = valid_b[:, None] & np.isfinite(vals)
+    v = np.where(fin_src, vals, 0.0)
+    if K_coarse is not None and n_smooth > 0:
+        Kc_v = K_coarse * valid_b[None, :].astype(np.float64)
+        dc = Kc_v.sum(axis=1)
+        inv_dc = np.where(dc > 1e-12, 1.0 / np.maximum(dc, 1e-12), 0.0)
+        Pc = inv_dc[:, None] * Kc_v
+        for _ in range(n_smooth):
+            v = Pc @ v
+    if not np.all(valid_b):
+        v[~valid_b] = np.nan
+    return v
+
+
 def interpolate_cell_isoclines(
     stratum_vals: np.ndarray,
     strata: np.ndarray,
@@ -651,18 +697,15 @@ def interpolate_cell_isoclines(
     K_coarse: np.ndarray | None = None,
     n_smooth: int = 2,
 ) -> np.ndarray:
-    """Laplace-Beltrami stratum-graph diffusion of per-stratum log2FC fields mapped to cells."""
-    vals = np.asarray(stratum_vals, dtype=np.float64)
-    K = vals.shape[0]
-    val_mask_k = np.ones(K, dtype=np.float64) if valid_strata is None else valid_strata.astype(np.float64)
+    """Laplace-Beltrami stratum-graph diffusion of per-stratum log2FC fields mapped to cells.
 
-    if K_coarse is not None:
-        Kc_v = K_coarse * val_mask_k[None, :]
-        dc = Kc_v.sum(axis=1)
-        inv_dc = np.where(dc > 1e-12, 1.0 / np.maximum(dc, 1e-12), 0.0)
-        Pc = inv_dc[:, None] * Kc_v
-        v = vals * val_mask_k[:, None]
-        for _ in range(n_smooth):
-            v = Pc @ v
-        return v[strata]
-    return vals[strata]
+    Cells with negative strata codes (e.g. filtered all-zero cells with code -1) map to `NaN`.
+    """
+    v = _diffuse_stratum_fields(stratum_vals, valid_strata, K_coarse=K_coarse, n_smooth=n_smooth)
+    K = v.shape[0]
+    st = np.asarray(strata, dtype=np.int64)
+    out = np.full((len(st), v.shape[1]), np.nan, dtype=np.float64)
+    ok = (st >= 0) & (st < K)
+    if np.any(ok):
+        out[ok] = v[st[ok]]
+    return out
