@@ -2,6 +2,16 @@
 
 All notable changes to Isocline (`isocline`).
 
+## [0.9.0] - 2026-12-24
+
+### Added & Accelerated (100% Bitwise-Exact Native Systems, Memory & Portability Release)
+- **Zero statistical changes vs v0.8.1:** All accuracy and applicable null classes (deterministic, so seed invariance is N/A) match v0.8.1 identically on the same inputs, including multi-group (`q >= 2`) contrasts (10 open empirical constants unchanged).
+- **Native C++ UMI count-recovery kernel (`umi_rows_c`):** Batched all-row UMI certificate and fused CSR inversion with read-only canonical index sharing (`1M x 20k` 30-nnz/cell `log1p` kernel drops `55.40 -> 0.97 s`, `57.2x`; `normalize_total` drops `57.48 -> 0.76 s`, `75.6x`; `-24 to -36 MB` lower peak RSS).
+- **Streaming state-memory architecture:** Streams stratum influence sums and bounds joint and dispersion workspaces (`200 donors x 20 cell types x 10k genes` `strata_key=` peak RSS drops `3,009.7 -> 916.9 MB`, `3.28x` less RAM, and wall time `64.19 -> 59.01 s`).
+- **Native multi-core mixed-model (`block=`) tile scheduler (`pql_*_c`):** Fused conditional mixed scores and memory-bounded (`<= 128 MiB` scratch cap) disjoint gene-tile scheduling (`15k`-gene `120 x 30` cohort drops `41.51 -> 8.60 s` `4.83x` on 6 workers under `OPENBLAS_NUM_THREADS=1` with `threadpoolctl`, and `49.47 -> 24.77 s` `2.00x` with `795.1 -> 534.6 MB` peak RSS on single-worker Linux runs; macOS and non-OpenMP wheels run serial without OpenMP), plus portable thread-safe `lgamma_r` (`#define _REENTRANT 1` on POSIX/macOS, `std::lgamma` on Windows).
+- **Zero-copy million-cell binary streaming:** Projects binary `0/1` donor and depth-bin occupancy counts directly in input order (`1M x 20k` 30-nnz/cell binary peak RSS drops `796.7 -> 601.2 MB`, `-195.5 MB`, with a `1.05 -> 1.48 s` wall tradeoff).
+- **Fast unblocked high-`p` stratum rejection (`_estimability.py`):** Early exit when strictly independent nuisance columns exhaust residual degrees of freedom (`50 donors x 60 covariates` without `block=` drops `32,844.2 -> 1.77 ms`, `18,514x` faster vs `v0.8.1`).
+
 ## [0.8.1] - 2026-12-24
 
 ### Fixed

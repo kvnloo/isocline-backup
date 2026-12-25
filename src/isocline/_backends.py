@@ -42,6 +42,16 @@ def _cache_dir() -> str:
     return d
 
 
+class _PqlTile(ctypes.Structure):
+    """Native PqlTile layout. Every array is aligned and kept alive in _pql_score."""
+    _fields_ = [(name, ctypes.c_int64) for name in ("D", "G", "B", "p", "paired")] + [
+        (name, ctypes.c_void_p) for name in (
+            "group", "counts", "kappa", "phi", "precision", "sigma", "design",
+            "u", "mu", "w", "root", "r", "score", "info", "raw", "block_x", "xw", "leverage",
+        )
+    ]
+
+
 def _configure_c_abi(lib):
     c_dp = ctypes.POINTER(ctypes.c_double)
     c_i32p = ctypes.POINTER(ctypes.c_int32)
@@ -179,6 +189,27 @@ def _configure_c_abi(lib):
                 _dt_dt, _it_dt, c_i64p, c_i32p, c_i32p, c_dp, c_u8p, c_dp, c_dp,
             ]
             getattr(lib, _fn_dt).restype = None
+    if hasattr(lib, 'pql_workers_c') and hasattr(lib, 'pql_worker_init_c'):
+        lib.pql_workers_c.argtypes = []
+        lib.pql_workers_c.restype = ctypes.c_int
+        lib.pql_worker_init_c.argtypes = []
+        lib.pql_worker_init_c.restype = None
+    if hasattr(lib, "pql_size_c"):
+        lib.pql_size_c.argtypes = []
+        lib.pql_size_c.restype = ctypes.c_int64
+        for name, args in (
+            ("predict", [c_dp, ctypes.c_int]), ("moments", [ctypes.c_int]),
+            ("whiten", []), ("response", [ctypes.c_int]), ("finish", []),
+        ):
+            fn = getattr(lib, f"pql_{name}_c")
+            fn.argtypes = [ctypes.POINTER(_PqlTile), *args]
+            fn.restype = None
+    if hasattr(lib, 'umi_rows_c'):
+        lib.umi_rows_c.argtypes = [
+            ctypes.c_int64, c_i64p, c_dp, c_dp, c_dp, c_dp, c_f32p,
+            *([ctypes.c_double] * 5),
+        ]
+        lib.umi_rows_c.restype = None
     return lib
 
 
@@ -569,21 +600,37 @@ def solve_block_firth_qlf(
     backend: str = "auto",
 ):
     """Exact O(G * D * p^2) Generalized Block-Schur Firth QLF for arbitrary block sizes m_b >= 1."""
-    b = resolve_backend(backend)
-    D, G = C.shape
-    p = X.shape[1]
-    p0 = X0.shape[1]
+    plan = _block_firth_design(X, X0, block_id)
+    return _fit_block_genes(C, L, k, phi, plan, max_iter, offset_dg, weights_dg, backend)
+
+
+def _block_firth_design(X, X0, block_id):
+    """Prepare the orthogonal basis once for every gene in a blocked fit."""
     bid = np.ascontiguousarray(block_id, dtype=np.int32)
     B = int(np.max(bid)) + 1
-
-    # Block-center X before block-QR so QR columns are orthogonal to block intercepts!
+    # Keep the row order inside each block, including the reduction order of
+    # NumPy's column means. A mask scan per block would cost O(D * B).
+    order = np.argsort(bid, kind="stable")
+    start = 0
     X_bc = X.copy()
-    for blk_i in range(B):
-        mb = (bid == blk_i)
-        if np.any(mb):
-            X_bc[mb] -= X_bc[mb].mean(axis=0, keepdims=True)
-    X0_bc = X_bc[:, :p0]
-    Xs, X0s, R_mat = _orthonormalize_design(X_bc, X0_bc)
+    for end in np.cumsum(np.bincount(bid, minlength=B)):
+        if end > start:
+            rows = order[start:end]
+            X_bc[rows] -= X_bc[rows].mean(axis=0, keepdims=True)
+            start = end
+    Xs, X0s, R_mat = _orthonormalize_design(X_bc, X_bc[:, :X0.shape[1]])
+    R_inv = np.linalg.solve(R_mat, np.eye(X.shape[1], dtype=np.float64))
+    return Xs, X0s, bid, B, R_inv
+
+
+def _fit_block_genes(C, L, k, phi, plan, max_iter, offset_dg, weights_dg, backend):
+    """Fit a gene slab using the same row layout as its prepared design."""
+    b = resolve_backend(backend)
+    D, G = C.shape
+    Xs, X0s, bid, B, R_inv = plan
+    p, p0 = Xs.shape[1], X0s.shape[1]
+    if D != len(Xs) or bid.shape != (D,):
+        raise ValueError("Blocked observations do not match the prepared design.")
 
     if b == "cpp" or (b == "cuda" and _load_cpp_lib() is not None):
         lib = _load_cpp_lib()
@@ -627,7 +674,6 @@ def solve_block_firth_qlf(
     else:
         res = _solve_block_firth_qlf_numpy(C, L, k, phi, Xs, X0s, bid, B, max_iter, offset_dg, weights_dg)
 
-    R_inv = np.linalg.solve(R_mat, np.eye(p, dtype=np.float64))
     res["beta"] = R_inv @ res["beta"]
     res["Finv"] = _backtransform_cov(R_inv, res["Finv"])
     return res
@@ -1535,3 +1581,183 @@ def csr_accum_disp_tile_zero_copy_cpp(
         sum_ye_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
     )
     return True
+
+
+def umi_rows_cpp(csr, logged, tolerances, *, convert=False, steps=None, certificate=None):
+    """Row certificate, counts from certified steps, or both in one pass.
+
+    With a certificate=(min_size, min_fraction), speculative counts are
+    returned only on success. A rejected chunk aborts the whole pass, even
+    if earlier chunks satisfied the row test. None requests the scalar twin.
+    """
+    # Load native library lazily when called on native paths (backend='numpy' skips umi_rows_cpp).
+    lib = _CPP_LIB if _CPP_LIB is not None else _load_cpp_lib()
+    if lib is None or not hasattr(lib, 'umi_rows_c'):
+        return None
+    n = csr.shape[0]
+    ptr = np.require(csr.indptr, dtype=np.int64, requirements="CA")
+    data = csr.data
+    if (ptr.shape != (n + 1,) or ptr[0] != 0 or ptr[-1] > data.size
+            or np.any(ptr[1:] < ptr[:-1]) or data.ndim != 1):
+        raise ValueError('Invalid CSR row pointers')
+    # CSR reserves may extend beyond the last logical entry.
+    data = data[:ptr[-1]]
+    compute = steps is None
+    steps = np.empty(n, dtype=np.float64) if compute else np.require(steps, dtype=np.float64, requirements="CA")
+    if steps.shape != (n,):
+        raise ValueError('One UMI step per row is required')
+    check = not convert or certificate is not None
+    fractions = np.empty(n, dtype=np.float64) if check else None
+    counts = np.empty(data.size, dtype=np.float32) if convert else None
+    dp = ctypes.POINTER(ctypes.c_double)
+    ip = ctypes.POINTER(ctypes.c_int64)
+    fp = ctypes.POINTER(ctypes.c_float)
+    begin = 0
+    # Bound float64 scratch by a million nonzeros (or a single wider row).
+    while begin < n:
+        a = int(ptr[begin])
+        end = max(begin + 1, int(np.searchsorted(ptr, a + 1_000_000, side='right')) - 1)
+        b = int(ptr[end])
+        if logged:
+            # dtype=float64 matches the reference's cast *before* expm1.
+            z = np.expm1(data[a:b], dtype=np.float64)
+        else:
+            z = np.require(data[a:b], dtype=np.float64, requirements="CA")
+        if not np.all(np.isfinite(z)):
+            return None
+        work = np.empty_like(z) if compute else None
+        lib.umi_rows_c(
+            end - begin, ptr[begin:].ctypes.data_as(ip), z.ctypes.data_as(dp),
+            work.ctypes.data_as(dp) if compute else None,
+            steps[begin:].ctypes.data_as(dp),
+            fractions[begin:].ctypes.data_as(dp) if check else None,
+            counts[a:].ctypes.data_as(fp) if convert else None, *tolerances,
+        )
+        if certificate is not None:
+            size, minimum = certificate
+            valid = np.diff(ptr[begin:end+1]) >= size
+            if np.any(valid & ((steps[begin:end] <= 0.) | (fractions[begin:end] < minimum))):
+                return False
+        begin = end
+    if certificate is not None:
+        return steps, counts
+    return counts if convert else (steps, fractions)
+
+
+def _pql_score(C, k, phi, precision, sigma, block, X, u, firth, incidence):
+    """Bind the conditional score to one independent tile, never a whole fit.
+
+    Keep all NumPy exp, inverse and einsum operations in the reference order.
+    A direct BLAS product and an optimized einsum can differ at even one bit,
+    especially for odd tile widths or between NumPy releases. Only block
+    sums with <= 2 terms have an unambiguous addition order.
+    """
+    lib = _CPP_LIB
+    D, G = C.shape
+    B = u.shape[0]
+    p = X.shape[1]
+    if (lib is None or not hasattr(lib, "pql_size_c") or not p or G == 1
+            or (p == 1 and firth) or ctypes.sizeof(_PqlTile) != lib.pql_size_c()):
+        return None
+    block = np.require(block, dtype=np.int64, requirements="CA")
+    if (block.shape != (D,) or np.any(block < 0) or np.any(block >= B)
+            or u.shape != (B, G) or u.dtype != np.float64 or not u.flags.carray
+            or incidence.shape != (B, D)):
+        raise ValueError("Invalid random-intercept grouping or workspace.")
+    paired = bool(np.max(np.bincount(block)) <= 2)
+    inputs = [block]
+
+    def addr(a, shape):
+        a = np.require(a, dtype=np.float64, requirements="CA")
+        if a.shape != shape:
+            raise ValueError("Unexpected random-intercept tensor shape.")
+        inputs.append(a)
+        return a.ctypes.data
+
+    counts, kap, disp = addr(C, (D, G)), addr(k, (D,)), addr(phi, (D, G))
+    weights = None if np.ndim(precision) == 0 and precision == 1 else addr(precision, (D, G))
+    sig, design = addr(sigma, (G,)), addr(X, (D, p))
+    rate, w, root, r = np.empty((4, D, G), dtype=np.float64)
+    score, info = np.empty((2, B, G), dtype=np.float64)
+    raw = None if paired else np.empty((D, G, p), dtype=np.float64)
+    block_x = np.empty((B, G, p), dtype=np.float64)
+    xw = np.empty((D, G, p), dtype=np.float64)
+    leverage = np.empty((D, G), dtype=np.float64) if firth else None
+    arrays = (u, rate, w, root, r, score, info, raw, block_x, xw, leverage)
+    tile = _PqlTile(D, G, B, p, paired, block.ctypes.data, counts, kap, disp,
+                    weights, sig, design, *(a.ctypes.data if a is not None else None for a in arrays))
+    # Store ndarray owners, not only integer addresses, through every C call.
+    tile.owners = inputs, arrays
+    steps = 2 if firth else 3
+    diag = np.arange(p)
+
+    def step(eta):
+        eta = np.require(eta, dtype=np.float64, requirements="CA")
+        if eta.shape != (D, G):
+            raise ValueError("Unexpected random-intercept predictor shape.")
+        ep = eta.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        for i in range(steps + 1):
+            lib.pql_predict_c(tile, ep, i != 0)
+            np.exp(rate, out=rate)
+            lib.pql_moments_c(tile, i == steps)
+            if not paired:
+                np.matmul(incidence, w, out=info)
+                if i < steps:
+                    np.matmul(incidence, r, out=score)
+                else:
+                    block_x[...] = np.einsum("bd,dgi->bgi", incidence, raw, optimize=True)
+        lib.pql_whiten_c(tile)
+        F = np.einsum("dgi,dgj->gij", xw, xw, optimize=True)
+        F[:, diag, diag] += np.maximum(1e-12 * np.trace(F, axis1=1, axis2=2) / p, 1e-15)[:, None]
+        inverse = np.linalg.inv(F)
+        if firth:
+            h = np.einsum("dgi,gij,dgj->dg", xw, inverse, xw, optimize=True)
+            np.clip(h, 0., .999, out=leverage)
+        lib.pql_response_c(tile, firth)
+        if not paired:
+            # Raw and block_x storage are reused as scalar response scratch.
+            rows = raw.reshape(-1)[:D*G].reshape(D, G)
+            sums = block_x.reshape(-1)[:B*G].reshape(B, G)
+            np.matmul(incidence, rows, out=sums)
+        lib.pql_finish_c(tile)
+        if firth:
+            grad = np.einsum("dgi,dg->ig", xw, r, optimize=True)
+            return np.einsum("gij,jg->ig", inverse, grad, optimize=True)
+        grad = np.einsum("dgi,dg->gi", xw, r, optimize=True)
+        return np.einsum("gij,gj->ig", inverse, grad, optimize=True)
+    return step
+
+
+def _pql_tiles(starts, solve, *, parallel, tile_bytes: int = 0):
+    """Each tile owns a disjoint gene slice and keeps its original stop test."""
+    lib = _CPP_LIB
+    # Don't change global process settings or launch competing BLAS pools.
+    if (not parallel or os.environ.get("OPENBLAS_NUM_THREADS") != "1"
+            or lib is None or not hasattr(lib, 'pql_worker_init_c') or not hasattr(lib, 'pql_workers_c')):
+        workers = 1
+    else:
+        workers = min(len(starts), lib.pql_workers_c())
+        if tile_bytes > 0 and workers > 1:
+            workers = max(1, min(workers, (128 * 1024 * 1024) // int(tile_bytes)))
+    if workers > 1:
+        # An environment variable may have changed after importing NumPy.
+        # Without confirmation of the loaded BLAS settings, stay serial.
+        try:
+            from threadpoolctl import threadpool_info
+        except ImportError:
+            workers = 1
+        else:
+            pools = [p for p in threadpool_info() if p["user_api"] == "blas"]
+            if not pools or any(p["num_threads"] != 1 for p in pools):
+                workers = 1
+    if workers <= 1:
+        for s in starts:
+            solve(s)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        errors = np.geterr()
+        def init():
+            lib.pql_worker_init_c()
+            np.seterr(**errors)
+        with ThreadPoolExecutor(max_workers=workers, initializer=init) as executor:
+            list(executor.map(solve, starts))

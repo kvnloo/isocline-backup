@@ -6,7 +6,12 @@
 //   4. pairwise_shifts_c: SQUAREM-accelerated signed NB deviance residual asymmetric spike-and-slab EM+Newton
 //   5. accumulate_csr_chunk_c & accumulate_psi_chunk_c: Zero-copy templated streaming chunk accumulators (f32/f64/i32/i64)
 
+#if !defined(_WIN32) && !defined(_REENTRANT)
+#define _REENTRANT 1
+#endif
+#include <cfloat>
 #include <cmath>
+#include <math.h>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -154,8 +159,17 @@ inline double nb_dev_pure(double y, double mu, double r) {
     return (dv > 0.0) ? dv : 0.0;
 }
 
+inline double _safe_lgamma(double x) {
+#if defined(_WIN32)
+    return std::lgamma(x);
+#else
+    int signp = 0;
+    return lgamma_r(x, &signp);
+#endif
+}
+
 inline double nb_log_pmf_cont(double y, double r, double log_p, double log_q, double lg_r) {
-    return std::lgamma(y + r) - lg_r - std::lgamma(y + 1.0) + r * log_p + y * log_q;
+    return _safe_lgamma(y + r) - lg_r - _safe_lgamma(y + 1.0) + r * log_p + y * log_q;
 }
 
 // Unified exact continuous NB expected deviance moments for ALL (mu_e, phi_e) > 0:
@@ -169,7 +183,7 @@ inline void nb_exact_deviance_moments(double mu_e, double phi_e, double& e_out, 
     // Stable log(p) = log(r / (r + mu)) = -log1p(mu/r) and log(q) = log(mu / (r + mu)) = -log1p(r/mu)
     double log_p = -std::log1p(mu_e / r);
     double log_q = -std::log1p(r / mu_e);
-    double lg_r = std::lgamma(r);
+    double lg_r = _safe_lgamma(r);
 
     // Case 1: Discrete exact sum around mode (sd <= 45 -> at most ~450 terms, exact to 1e-12!)
     if (sd <= 45.0) {
@@ -1963,7 +1977,9 @@ ISOCLINE_API void solve_block_firth_qlf_c(
             return conv;
         };
 
-        #pragma omp for schedule(dynamic, 16)
+        // A memory-bounded tile can contain fewer genes than the previous
+        // scheduling chunk. Each gene owns its output and convergence test.
+        #pragma omp for schedule(dynamic)
         for (int64_t g = 0; g < G; ++g) {
             std::fill(b_csum.begin(), b_csum.end(), 0.0);
             for (int64_t d = 0; d < D; ++d) {
@@ -3375,3 +3391,238 @@ ISOCLINE_API void csr_accum_disp_tile_f64_i64_c(
     double* sum_y2_out, double* sum_ye_out
 ) { csr_accum_disp_tile_impl<double, int64_t>(N, G, B_k, D, data, indices, indptr, donor_idx, local_k, ell, valid_kd, sum_y2_out, sum_ye_out); }
 }
+
+// The native row certificate and conditional score mirror NumPy operations
+// with one rounding per product and add. Do not change contraction in the
+// original likelihood kernels above, including on ARM where FMA is standard.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+
+// Each row owns a disjoint segment.  NumPy computes expm1 on the same float64
+// data as the scalar reference.  Sorting the scratch copy never reorders CSR.
+extern "C" ISOCLINE_API void umi_rows_c(
+    int64_t n, const int64_t* ptr, const double* z, double* scratch,
+    double* steps, double* fractions, float* counts,
+    double gap_rel, double gap_floor, double cap, double atol, double rtol
+) {
+    if (n <= 0) return;
+    const int64_t origin = ptr[0];
+    #pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t a = ptr[i] - origin, b = ptr[i+1] - origin;
+        if (a >= b) {
+            if (scratch) steps[i] = 0.;
+            if (fractions) fractions[i] = 0.;
+            continue;
+        }
+        if (scratch) {
+            double* v = scratch + a;
+            // Multiplicity never changes a positive adjacent gap. Keep distinct
+            // values while their linear lookup costs no more than a sort;
+            // revert to sorting every value if the row is nearly continuous.
+            int64_t logn = 0;
+            for (int64_t w = b-a; w; w >>= 1) ++logn;
+            int64_t len = 0;
+            for (int64_t j = a; j < b; ++j) {
+                if (std::find(v, v+len, z[j]) != v+len) continue;
+                if (len >= logn) {
+                    std::copy(z+a, z+b, v);
+                    len = b-a;
+                    break;
+                }
+                v[len++] = z[j];
+            }
+            std::sort(v, v+len);
+            double s = v[0];
+            if (s <= 0.) {
+                steps[i] = 0.;
+            } else {
+                for (int64_t j = 1; j < len; ++j) {
+                    double ds = v[j] - v[j-1];
+                    if (ds > gap_rel * std::max(v[j-1], gap_floor)) s = std::min(s, ds);
+                }
+                steps[i] = s;
+            }
+        }
+        const double step = steps[i];
+        if (fractions) {
+            int64_t ok = 0;
+            if (step > 0.) {
+                for (int64_t j = a; j < b; ++j) {
+                    double q = z[j] / step;
+                    const double rounded = std::nearbyint(q);
+                    if (counts) counts[j] = (std::isfinite(rounded) && std::abs(rounded) <= static_cast<double>(FLT_MAX))
+                        ? static_cast<float>(rounded) : (rounded < 0. ? -FLT_MAX : FLT_MAX);
+                    ok += std::abs(q - rounded) < std::min(cap, atol + rtol*std::abs(q));
+                }
+            } else if (counts) {
+                std::fill(counts+a, counts+b, 0.f);
+            }
+            fractions[i] = static_cast<double>(ok) / (b-a);
+        } else if (counts) {
+            for (int64_t j = a; j < b; ++j) {
+                if (step > 0.) {
+                    const double rounded = std::nearbyint(z[j]/step);
+                    counts[j] = (std::isfinite(rounded) && std::abs(rounded) <= static_cast<double>(FLT_MAX))
+                        ? static_cast<float>(rounded) : (rounded < 0. ? -FLT_MAX : FLT_MAX);
+                } else {
+                    counts[j] = 0.f;
+                }
+            }
+        }
+    }
+}
+
+// One workspace per gene tile. All pointer arguments are held by the Python
+// caller for the entire tile. Reuse the design scratch for the scalar response
+// after leverage has been computed. Block sums of 1 or 2 terms are unique;
+// for larger groups NumPy must choose its original BLAS reduction order.
+struct PqlTile {
+    int64_t D, G, B, p, paired;
+    const int64_t* group;
+    const double *counts, *kappa, *phi, *precision, *sigma, *design;
+    double *u, *mu, *w, *root, *r, *score, *info, *raw, *block_x, *xw, *leverage;
+
+    void predict(const double* eta, bool update) const {
+        if (update) {
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t g = 0; g < G; ++g) {
+                    const int64_t i = b * G + g;
+                    const double h = std::max(sigma[g] * info[i] + 1., 1e-12);
+                    const double du = (sigma[g] * score[i] - u[i]) / h;
+                    u[i] = std::clamp(u[i] + std::clamp(du, -2., 2.), -8., 8.);
+                }
+            }
+        }
+        for (int64_t d = 0; d < D; ++d) {
+            const double* offset = u + group[d] * G;
+            for (int64_t g = 0; g < G; ++g) {
+                const int64_t i = d * G + g;
+                mu[i] = std::clamp(eta[i] + offset[g], -25., 25.);
+            }
+        }
+    }
+
+    template<bool final> void moments() const {
+        if (paired) {
+            std::fill(info, info + B * G, 0.);
+            if (final) std::fill(block_x, block_x + B * G * p, 0.);
+            else std::fill(score, score + B * G, 0.);
+        }
+        for (int64_t d = 0; d < D; ++d) {
+            const int64_t b = group[d] * G;
+            for (int64_t g = 0; g < G; ++g) {
+                const int64_t i = d * G + g;
+                const double den = std::max(kappa[d] + phi[i] * mu[i], 1e-12);
+                const double prec = precision ? precision[i] : 1.;
+                const double ww = prec * (mu[i] / den);
+                if (paired) info[b + g] += ww;
+                if (final || !paired) w[i] = ww;
+                if (!final) {
+                    const double y = prec * (counts[i] - mu[i]) / den;
+                    if (paired) score[b + g] += y;
+                    else r[i] = y;
+                } else {
+                    root[i] = std::sqrt(std::max(ww, 0.));
+                    for (int64_t j = 0; j < p; ++j) {
+                        const double v = design[d * p + j] * ww;
+                        if (paired) block_x[(b + g) * p + j] += v;
+                        else raw[i * p + j] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    void whiten() const {
+        // Reuse score and information as the Woodbury factor and reciprocal.
+        for (int64_t b = 0; b < B; ++b) {
+            for (int64_t g = 0; g < G; ++g) {
+                const int64_t i = b * G + g;
+                const double v = info[i];
+                score[i] = 1. - 1. / std::sqrt(1. + sigma[g] * v);
+                info[i] = v > 1e-30 ? 1. / v : 0.;
+                for (int64_t j = 0; j < p; ++j) block_x[i * p + j] *= info[i];
+            }
+        }
+        for (int64_t d = 0; d < D; ++d) {
+            const int64_t b = group[d] * G;
+            for (int64_t g = 0; g < G; ++g) {
+                const int64_t i = d * G + g;
+                for (int64_t j = 0; j < p; ++j) {
+                    const double xb = block_x[(b + g) * p + j];
+                    xw[i * p + j] = root[i] * (design[d * p + j] - score[b + g] * xb);
+                }
+            }
+        }
+    }
+
+    template<bool firth> void response() const {
+        if (paired) std::fill(block_x, block_x + B * G, 0.);
+        for (int64_t d = 0; d < D; ++d) {
+            const int64_t b = group[d] * G;
+            for (int64_t g = 0; g < G; ++g) {
+                const int64_t i = d * G + g;
+                const double prec = precision ? precision[i] : 1.;
+                if (firth) {
+                    const double adj = prec > 0. ? 0.5 * leverage[i] * (kappa[d] / std::max(prec * mu[i], 1e-12)) : 0.;
+                    r[i] = u[b + g] + (counts[i] - mu[i]) / std::max(mu[i], 1e-12) + adj;
+                } else {
+                    const double den = std::max(kappa[d] + phi[i] * mu[i], 1e-12);
+                    r[i] = w[i] > 1e-30 ? (prec * (counts[i] - mu[i]) / den) / w[i] : 0.;
+                }
+                if (paired) block_x[b + g] += w[i] * r[i];
+                else raw[i] = w[i] * r[i];
+            }
+        }
+    }
+
+    void finish() const {
+        for (int64_t d = 0; d < D; ++d) {
+            const int64_t b = group[d] * G;
+            for (int64_t g = 0; g < G; ++g) {
+                const int64_t i = d * G + g;
+                const double mean = block_x[b + g] * info[b + g];
+                r[i] = root[i] * (r[i] - score[b + g] * mean);
+            }
+        }
+    }
+};
+
+extern "C" ISOCLINE_API int64_t pql_size_c() { return sizeof(PqlTile); }
+extern "C" ISOCLINE_API void pql_predict_c(const PqlTile* t, const double* eta, int update) {
+    t->predict(eta, update != 0);
+}
+extern "C" ISOCLINE_API void pql_moments_c(const PqlTile* t, int final) {
+    if (final) t->moments<true>(); else t->moments<false>();
+}
+extern "C" ISOCLINE_API void pql_whiten_c(const PqlTile* t) { t->whiten(); }
+extern "C" ISOCLINE_API void pql_response_c(const PqlTile* t, int firth) {
+    if (firth) t->response<true>(); else t->response<false>();
+}
+extern "C" ISOCLINE_API void pql_finish_c(const PqlTile* t) { t->finish(); }
+
+// Mirror the caller's native worker budget. Restrict nested native loops only
+// on temporary worker threads, never on the calling Python thread.
+extern "C" ISOCLINE_API int pql_workers_c() {
+#ifdef _OPENMP
+    return std::min(omp_get_num_procs(), omp_get_max_threads());
+#else
+    return 1;
+#endif
+}
+extern "C" ISOCLINE_API void pql_worker_init_c() {
+#ifdef _OPENMP
+    omp_set_num_threads(1);
+#endif
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif

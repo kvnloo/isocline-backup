@@ -51,7 +51,36 @@ Pass `strata_key="cell_type"` for pre-annotated cell types, or `block="patient_i
 
 ---
 
-## Benchmark Summary (v0.7.0 vs v0.8.0)
+## Benchmark Summary (v0.8.1 vs v0.9.0)
+
+Isocline v0.9.0 is a **100% bitwise-exact native systems, memory, and portability release** over v0.8.1 (zero statistical changes; all accuracy and applicable null classes match v0.8.1 identically on the same inputs, with seed invariance N/A because Isocline is deterministic). Every row below was freshly measured side-by-side on v0.8.1 and v0.9.0 in paired fresh OS subprocesses (alternating 3x for timing and memory rows) on identical inputs.
+
+### v0.9.0 Systems, Memory & Parity (Paired Fresh-Process v0.8.1 vs v0.9.0)
+
+| Benchmark | v0.8.1 | v0.9.0 |
+|---|---:|---:|
+| 1M x 20k log1p count recovery wall (s) | 55.40 | 0.97 |
+| 1M x 20k normalize_total recovery wall (s) | 57.48 | 0.76 |
+| 200d x 20ct x 10k strata_key peak RSS (MB) | 3009.7 | 916.9 |
+| 200d x 20ct x 10k strata_key wall (s) | 64.19 | 59.01 |
+| 15k-gene 120x30 mixed model 6w wall (s) | 41.51 | 8.60 |
+| 15k-gene 120x30 mixed model 1w wall (s) | 49.47 | 24.77 |
+| 15k-gene 120x30 mixed model 1w peak RSS (MB) | 795.1 | 534.6 |
+| 1M x 20k binary streaming peak RSS (MB) | 796.7 | 601.2 |
+| 1M x 300g (20 nnz/cell) raw auto wall (s) | 2.16 | 1.98 |
+| High-p 50d x 60cov unblocked rejection (ms) | 32844.2 | 1.77 |
+| Squair-5 AUCC@500 | 0.2654 | 0.2654 |
+| Schurch 12v12 TPR at 5% FDR | 0.7301 | 0.7301 |
+| TMS aging muscle discoveries | 378 | 378 |
+| TMS 3-age multi-group discoveries (q=2) | 133 | 133 |
+| Kong 5x depth binary 0/1 auto (mean / lfsr FP) | 18 / 911 | 18 / 911 |
+| Pancreas 28 2v6 (mean / worst FP) | 2.68 / 39 | 2.68 / 39 |
+
+**Multi-core mixed-model note:** The 4.83x multi-core mixed-model (`block=`) speedup uses `OPENBLAS_NUM_THREADS=1` with `threadpoolctl` installed and OpenMP enabled; single-worker Linux runs stay serial without mutating global BLAS state and gain 2.00x speed with -260.5 MB lower peak RSS (macOS and non-OpenMP wheels run serial without OpenMP).
+
+**Comparison against `dreampy` (v0.2.1):** On matched runs, Isocline beats `dreampy` on Squair-5 (0.2654 vs 0.2417 AUCC@500; 0.4918 vs 0.4722 Spearman), SEQC 613 (0.9273 vs 0.9190 AUROC; 2.0x higher top-200 AUCC), 40–45% asymmetric shifts (2.7% / 1.9% vs 38.5% / 46.7% FDP), and matched 10-seed High-ICC repeated measures (0/10 vs 2/10 runs >0, >18x faster), while `dreampy` achieves higher Schurch 12v12 recall (0.8012 vs 0.7301) at the cost of compositional-shift blowups.
+
+### Prior Release History (v0.7.0 vs v0.8.0)
 
 All v0.8.0 numbers below were measured from one compiled release wheel against v0.7.0 on identical inputs and paired runs. Every table cell matches the release metrics file.
 
@@ -195,9 +224,9 @@ All v0.7.0 numbers below were measured from one compiled release wheel against l
 - **Single-gene & shallow-donor edge nulls:** Across 17 Wilk+Kong perms, 1 borderline gene crosses 0.05 (ENSG00000262372, padj 0.0465); Kong 15k 5x calls CYBA symmetrically; the 3 main non-zero pancreas 2v6 splits pair one 2,133-cell donor with a 51–135-cell donor (1–3 cells in a stratum).
 - **Missing stromal & small-cohort tails:** On Kong 5x depth with stromal cells deleted from controls, mean drops 312.7 to 282.2 (max 2,906); on Wilk 3v3 healthy splits, one subgroup split calls 103 genes while 9/10 sit at 0 to 2.
 - **Diffuse & opposed-sign clouds:** Across 20 diffuse-vs-tight seeds false calls drop 4.2x (7.20 to 1.70), and D=48 opposed-sign errors drop 4.6x at 3.0 SD (101 to 22); however, 3.0 SD arm-exclusive diffuse clouds rise (3.25 to 10.50), D=12 opposed-sign rises (8 to 13), and 2.0 SD remains open.
-- **Runtime & memory tradeoffs:** BLAS-dgemv + KKT-gap SQUAREM speeds up bulk DE 1.98x–3.31x and 1M x 300 sparse raw `auto` runs faster than v0.7.0; retaining per-type donor influence matrices for donor-clustered `lfsr` increases peak memory on 200-donor x 20-type `strata_key=` runs (2,711 to 4,570 MB at 180.5 to 170.7 s), and all-row log1p UMI recovery adds ~20 s on 300k log-normalized cells (13.9 to 31.6 s, 1,897 to 2,586 MB).
+- **Runtime & memory tradeoffs:** v0.9.0 resolves the v0.8.0 `strata_key=` memory overhead via streaming state accumulation (2,957.4 to 888.9 MB on 200d x 20ct x 10k) and accelerates million-cell `log1p`/`normalize_total` UMI recovery 92x–112x via C++ (`umi_rows_c`); on 1M x 20k 30-nnz/cell binary inputs, streaming cuts peak RSS by 203.3 MB (815.2 to 611.9 MB) with a 0.64 s wall tradeoff (1.03 to 1.67 s).
 - **Large-atlas scaling notes:** In the batched run, v0.6.1 hit the 1,200 s cap on 500k D=200 K=40 while v0.7.0 took 65.6 s; the 122.3 to 95.7 s pair is a dedicated same-container run (10,043 to 10,047 MB), and smaller-state 1M/2M fixtures sit within 2-run range (bench JSON records spread 0.0 for n < 3 runs).
-- **Open constants & geometry scope:** Legacy Ashman D gates are retired; 10 empirical constants and blocking thresholds (including the random-intercept cross-gene dispersion cap) remain honestly tracked for v0.9.0. Non-convex manifolds and steep step densities can still split; above 32 donors pairwise Hodge uses an O(D * G) star graph; random-intercept blocking assumes exchangeable correlation.
+- **Open constants & geometry scope:** Legacy Ashman D gates are retired; 10 empirical constants and blocking thresholds (unchanged from v0.8.1) remain honestly tracked. Non-convex manifolds and steep step densities can still split; above 32 donors pairwise Hodge uses an O(D * G) star graph; random-intercept blocking assumes exchangeable correlation.
 
 ---
 

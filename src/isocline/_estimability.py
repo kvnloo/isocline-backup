@@ -593,6 +593,7 @@ def resolve_stratum_design(
             _keep = np.ones(R.shape[1], dtype=bool)
             _Q_nuis = np.empty((n, 0), dtype=np.float64)
             _kept_nuis_cols: list[int] = []
+            _n_strict_indep = 0
             for _j in range(R.shape[1]):
                 if not _is_nuis[_j]:
                     continue
@@ -601,7 +602,13 @@ def resolve_stratum_design(
                     _v = _v - _Q_nuis @ (_Q_nuis.T @ _v)
                     _v = _v - _Q_nuis @ (_Q_nuis.T @ _v)
                 _vn = float(np.linalg.norm(_v))
-                if _vn <= _tol_chk and _kept_nuis_cols:
+                if _vn > _tol_chk:
+                    _n_strict_indep += 1
+                    # When block_id is None, >= n - q strictly well-conditioned independent nuisance cols
+                    # already prove zero residual df -> immediate O(n*p^2) rejection without O(p^3) Fraction GS!
+                    if block_id is None and (_n_strict_indep + q) >= n:
+                        return _fail("insufficient_residual_df", route="residual")
+                elif _kept_nuis_cols:
                     # Certify exact rational dependence via fraction-free integer Gram-Schmidt (zero tolerance heuristic!)
                     _cols_f = [[Fraction(float(R[i, c])) for i in range(n)] for c in _kept_nuis_cols]
                     _, _b_int, _sq_n = _exact_int_orth_basis(_cols_f)

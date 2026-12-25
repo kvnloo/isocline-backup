@@ -4802,6 +4802,8 @@ def test_v070_r4_all_cpp_exports_ctypes_abi_exact():
         if "*" in p:
             if "void" in p:
                 return ctypes.c_void_p
+            if re.fullmatch(r"(?:const )?PqlTile\s*\*\s*\w+", p):
+                return ctypes.POINTER(bk._PqlTile)
             if "double" in p:
                 return ctypes.POINTER(ctypes.c_double)
             if "float" in p:
@@ -6069,3 +6071,124 @@ def test_v080_de_block_armswap_and_offset_invariance():
     tb1 = isocline.bulk(pd.DataFrame(Y_b, columns=cols), pd.DataFrame({"x": 1.75e9 + 600.0 * a_u, "p": p_u}), "~ x", "x", block="p", backend="cpp").table
     assert int(np.sum((tb0["padj"].fillna(1).values < 0.05) != (tb1["padj"].fillna(1).values < 0.05))) == 0
     assert float(np.nanmax(np.abs(tb0["pval"].values - tb1["pval"].values))) < 1e-6
+
+
+def test_v081_estimability_nuisance_pruning_and_fast_high_p_rejection():
+    """Directly verify resolve_stratum_design prunes exact stratum-constant nuisance columns in original column order,
+    preserves genuinely distinct near-collinear covariates (1 + 2^-48 * t), and rejects n <= p_nuis in < 0.2 s."""
+    import time
+    from isocline._estimability import resolve_stratum_design
+
+    # 1. Exact duplicate nuisance column (Intercept == batch_B == 1) pruned to [Intercept, arm] (2 cols, route='bound')
+    n = 12
+    arm = np.array([0.0] * 6 + [1.0] * 6)
+    X_dup = np.column_stack([np.ones(n), np.ones(n), arm])
+    X_arm = np.column_stack([np.ones(n), arm])
+    L_dup = np.array([[0.0, 0.0, 1.0]])
+    L_arm = np.array([[0.0, 1.0]])
+    res_dup = resolve_stratum_design(X_dup, L_dup, np.ones(n, dtype=bool))
+    res_arm = resolve_stratum_design(X_arm, L_arm, np.ones(n, dtype=bool))
+    assert res_dup["supported"] and res_dup["route"] == "bound"
+    assert res_dup["X_stratum"].shape == (n, 2)
+    assert np.array_equal(res_dup["X_stratum"], res_arm["X_stratum"])
+
+    # 2. Near-collinear confounding (1 + 2^-48 * arm) MUST NOT be pruned (remains unestimable!)
+    X_near = np.column_stack([np.ones(n), 1.0 + (2.0 ** -48) * arm, arm])
+    res_near = resolve_stratum_design(X_near, L_dup, np.ones(n, dtype=bool))
+    assert not res_near["supported"], "Near-collinear 1 + 2^-48 * arm was falsely pruned!"
+
+    # 3. High-p rank-exhausted design (50 donors x 60 numeric covariates) rejects in < 0.2 s (was ~32 s)!
+    rng = np.random.default_rng(13901)
+    n_hi, p_cov = 50, 60
+    X_hi = np.column_stack([np.ones(n_hi), rng.normal(size=(n_hi, p_cov)), np.array([0.0] * 25 + [1.0] * 25)])
+    L_hi = np.zeros((1, X_hi.shape[1])); L_hi[0, -1] = 1.0
+    t0 = time.perf_counter()
+    res_hi = resolve_stratum_design(X_hi, L_hi, np.ones(n_hi, dtype=bool))
+    dt = time.perf_counter() - t0
+    assert not res_hi["supported"] and res_hi["reason"] == "insufficient_residual_df"
+    assert dt < 0.2, f"50d x 60cov rejection took {dt:.3f}s (expected < 0.2s)"
+
+
+def _check_parallel_mixed_fit():
+    import threading
+    from threadpoolctl import threadpool_info
+    from isocline import _backends as bk, math_core as core
+
+    lib = bk._load_cpp_lib()
+    if lib is None or lib.pql_workers_c() < 2:
+        raise SystemExit(77)
+    pools = [p for p in threadpool_info() if p["user_api"] == "blas"]
+    if not pools or any(p["num_threads"] != 1 for p in pools):
+        raise SystemExit(77)
+    counts, meta = _make_bulk_fixture(seed=91, D=24, G=1409)
+    meta["patient"] = np.arange(len(meta)) // 2
+
+    def fit():
+        result = isocline.bulk(counts, meta, "~ condition + age", "condition[T.B]",
+                               block="patient", backend="cpp")
+        assert result.diagnostics["block_mode"] == "random_intercept"
+        return result.table
+
+    barrier = threading.Barrier(2, timeout=20)
+    score = core._pql_score
+    calls = set()
+
+    def checked(*args, **kwargs):
+        step = score(*args, **kwargs)
+        assert step is not None
+        if kwargs["firth"]:
+            calls.add(threading.get_ident())
+            barrier.wait()
+        return step
+
+    core._pql_score = checked
+    parallel = fit()
+    assert threading.get_ident() not in calls and len(calls) >= 2
+    core._pql_score = score
+    schedule = core._pql_tiles
+    core._pql_tiles = lambda starts, solve, **kw: schedule(starts, solve, parallel=False)
+    pd.testing.assert_frame_equal(fit(), parallel, check_exact=True)
+
+
+def test_parallel_mixed_fit_reaches_two_workers():
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    pytest.importorskip("threadpoolctl")
+    root = str(pathlib.Path(isocline.__file__).resolve().parents[1])
+    env = dict(os.environ, OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               OMP_NUM_THREADS="2", PYTHONPATH=root)
+    check = 'import runpy,sys; runpy.run_path(sys.argv[1])["_check_parallel_mixed_fit"]()'
+    proc = subprocess.run([sys.executable, "-c", check, str(pathlib.Path(__file__).resolve())],
+                          env=env, capture_output=True, text=True, timeout=120)
+    if proc.returncode == 77:
+        pytest.skip("Two OpenMP workers and single-thread BLAS required")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_v090_multigroup_q2_pinned_v081_parity():
+    """Pin deterministic 3-group (q=2) contrast output to exact v0.8.1 values (catches Stage-B MV pi0 drift)."""
+    rng = np.random.default_rng(90901)
+    D, G = 18, 400
+    grp = pd.Categorical([f"L{i % 3}" for i in range(D)], ["L0", "L1", "L2"])
+    mu = np.exp(rng.normal(4.0, 1.3, G))
+    eff = np.zeros((3, G))
+    eff[1:, :180] = np.abs(rng.normal(1.2, 0.35, (2, 180)))
+    Y = rng.poisson(mu[None] * np.exp(eff[np.arange(D) % 3] + rng.normal(0.0, 0.22, (D, G)))).astype(float)
+    df = pd.DataFrame(Y, index=[f"S{i}" for i in range(D)], columns=[f"G{j:04d}" for j in range(G)])
+    md = pd.DataFrame({"g": grp}, index=df.index)
+    t = isocline.bulk(df, md, "~ g", ["g[T.L1]", "g[T.L2]"], backend="numpy").table
+    pv = t["pval"].fillna(1.0).values
+    assert int((t["padj"].fillna(1.0) < 0.05).sum()) == 183
+    expected_p200 = np.array([
+        0.38806013480353796,
+        0.9302223673704305,
+        0.7817009737392326,
+        0.6921858353830552,
+        0.7774968298188216,
+        0.37464011520714546,
+    ])
+    np.testing.assert_allclose(pv[195:201], expected_p200, rtol=1e-11, atol=1e-12)
+    assert abs(float(np.sum(pv)) - 119.79915324713014) < 1e-10
