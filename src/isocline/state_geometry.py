@@ -749,19 +749,34 @@ def find_states(Y, chart, total, donor, axes=None, chunk_size=50_000, native=Tru
 
 
 def _fits(C, here, lib):
-    """How well the molecules of donor d in state k fit state j's profile: (D, K, K), -inf where the donor has no cells."""
+    """How well the molecules of donor d in state k fit state j's donor-centered profile: (D, K, K), -inf where the donor has no cells.
+    Removing each donor's multiplicative mean shift across states makes profile scoring invariant to global donor-level factors."""
     K, D, G = C.shape
+    if K <= 1:
+        return np.full((D, K, K), -np.inf)
     common = C.sum(axis=(0, 1), dtype=np.float64)
     gene = np.flatnonzero(common)
+    if gene.size == 0:
+        return np.full((D, K, K), -np.inf)
     common, fit = common[gene] / common.sum(), np.full((D, K, K), -np.inf)
     if lib is not None and C.dtype in (np.float64, np.uint32) and C.flags.c_contiguous:
         lib.law_strays_c(K, D, G, gene.size, _ptr(gene), C.ctypes.data, int(C.dtype == np.uint32), _ptr(np.ascontiguousarray(here, dtype=np.uint8)), _ptr(common), _ptr(fit))
         return fit
     whole = C[:, :, gene].sum(axis=1, dtype=np.float64)
+    whole_sum = whole.sum(axis=1)
 
     def others(d):
         A = C[:, d][:, gene].astype(np.float64)
-        return A, (whole - A + gene.size * common) / (whole.sum(axis=1) - A.sum(axis=1) + gene.size)[:, None]
+        a_sum = A.sum(axis=1)
+        P = (whole - A + gene.size * common) / (whole_sum - a_sum + gene.size)[:, None]
+        tot_d = float(a_sum.sum())
+        if tot_d > 0.0:
+            w_d = a_sum / tot_d
+            base_d = (A.sum(axis=0) + gene.size * common) / (tot_d + gene.size)
+            shift = base_d / np.maximum(w_d @ P, 1e-300)
+            P = P * shift[None, :]
+            P /= np.maximum(P.sum(axis=1, keepdims=True), 1e-300)
+        return A, P
 
     over = square = 0.0
     for d in range(D):
@@ -772,20 +787,31 @@ def _fits(C, here, lib):
     for d in range(D):
         A, P = others(d)
         for k in np.flatnonzero(here[:, d]):
-            m = A[k].sum() * P[here[:, d]]
+            m = A[k].sum() * np.maximum(P[here[:, d]], 1e-300)
             fit[d, k, here[:, d]] = (A[k] * (np.log(m) - np.log1p(f * m)) - np.log1p(f * m) / f).sum(axis=1)
     return fit
-
 
 def strays(st, state, donor, native=True):
     """Cells of a donor in a state that belong elsewhere: all of them go to another state in which the donor has cells, if their molecules, all together, are more likely under that state's
     profile. Profiles are those of the other donors, with one molecule per gene shared out like all molecules; counts scatter around them with the variance that donors have, one number for all.
     st: sums over the cells of every donor and state; they, and the state of every cell, are changed in place."""
     here = np.asarray(st["L"]) > 0.0
-    fit, own = _fits(st["C"], here, _lib("auto" if native else "numpy")), np.arange(len(here))
-    to = np.where(here.T & (fit.max(axis=2) > fit[:, own, own]), fit.argmax(axis=2), own)  # (D, K)
+    C = st["C"]
+    lib, own = _lib("auto" if native else "numpy"), np.arange(len(here))
+    if lib is not None and C.dtype in (np.float64, np.uint32) and C.flags.c_contiguous:
+        K, D, G = C.shape
+        common = C.sum(axis=(0, 1), dtype=np.float64)
+        gene = np.flatnonzero(common)
+        common = common[gene] / common.sum() if gene.size else common[:0]
+        to = np.empty((D, K), dtype=np.int64)
+        lib.law_destinations_c(K, D, G, gene.size, _ptr(gene), C.ctypes.data, int(C.dtype == np.uint32), _ptr(np.ascontiguousarray(here, dtype=np.uint8)), _ptr(common), _ptr(to), None, None)
+    else:
+        fit = _fits(C, here, lib)
+        to = np.where(here.T & (fit.max(axis=2) > fit[:, own, own]), fit.argmax(axis=2), own)
     moves = [(d, k, to[d, k]) for d, k in zip(*np.nonzero(to != own))]
-    for name in ("C", "L", "S2", "S3", "S4", "count", "full"):
+    for name in ("C", "L", "S2", "S3", "S4", "count", "full", "Q", "T"):
+        if name not in st:
+            continue
         part = [(d, k, j, st[name][k, d].copy()) for d, k, j in moves]
         for d, k, j, x in part:
             st[name][k, d] -= x

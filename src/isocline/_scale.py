@@ -410,6 +410,8 @@ def _normalised(Y):
     M.eliminate_zeros()
     n = np.diff(M.indptr)
     seen = n > 0
+    if not np.any(seen) or int(n[seen].min()) == int(n[seen].max()):
+        return Y, 0.0, False
     x, first = np.log(n[seen].astype(np.float64)), M.indptr[:-1][seen]
     x -= x.mean()
     y, top = M.data, float(M.data.max())
