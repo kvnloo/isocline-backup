@@ -141,20 +141,21 @@ def build_design_and_contrast(meta_donor, formula: str, contrast):
     if isinstance(contrast, tuple) and len(contrast) == 3 and all(isinstance(x, str) for x in contrast):
         fac, lev_num, lev_den = contrast
         if fac in meta_donor.columns:
-            p = len(cols)
-            L_vec = np.zeros((1, p), dtype=np.float64)
-            col_num = [i for i, c in enumerate(cols) if c in (f"{fac}[T.{lev_num}]", f"C({fac})[T.{lev_num}]")]
-            col_den = [i for i, c in enumerate(cols) if c in (f"{fac}[T.{lev_den}]", f"C({fac})[T.{lev_den}]")]
-            present_levels = set(meta_donor[fac].astype(str).unique())
-            if lev_num not in present_levels:
-                raise ValueError(f"Contrast level {lev_num!r} not found in metadata column {fac!r} ({sorted(present_levels)}).")
-            if lev_den not in present_levels:
-                raise ValueError(f"Contrast level {lev_den!r} not found in metadata column {fac!r} ({sorted(present_levels)}).")
-            if col_num:
-                L_vec[0, col_num[0]] += 1.0
-            if col_den:
-                L_vec[0, col_den[0]] -= 1.0
-            if np.all(L_vec == 0.0):
+            col_vals = meta_donor[fac]
+            str_to_raw = {str(v): v for v in col_vals.dropna().unique()}
+            if lev_num not in str_to_raw:
+                raise ValueError(f"Contrast level {lev_num!r} not found in metadata column {fac!r} ({sorted(str_to_raw)}).")
+            if lev_den not in str_to_raw:
+                raise ValueError(f"Contrast level {lev_den!r} not found in metadata column {fac!r} ({sorted(str_to_raw)}).")
+            # Derive exact linear contrast directly from Patsy design_info (works for ~ cond, ~ 0 + cond, Treatment(), Sum(), Helmert(), etc.)
+            probe = meta_donor.iloc[[0, 0]].copy()
+            if isinstance(probe[fac].dtype, pd.CategoricalDtype):
+                probe[fac] = pd.Categorical([str_to_raw[lev_num], str_to_raw[lev_den]], categories=probe[fac].cat.categories, ordered=probe[fac].cat.ordered)
+            else:
+                probe[fac] = [str_to_raw[lev_num], str_to_raw[lev_den]]
+            P_mat = np.asarray(patsy.build_design_matrices([dmat.design_info], probe)[0], dtype=np.float64)
+            L_vec = P_mat[0:1, :] - P_mat[1:2, :]
+            if np.allclose(L_vec, 0.0):
                 raise ValueError(f"Contrast tuple {contrast!r} produced a zero contrast vector.")
             X0, X1 = _linear_contrast(X_raw, L_vec, cols)
             return X0, X1, [f"{fac}:{lev_num}_vs_{lev_den}"], factor_keys

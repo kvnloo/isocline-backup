@@ -178,6 +178,57 @@ def _configure_c_abi(lib):
             fn = getattr(lib, name)
             fn.argtypes = args
             fn.restype = None
+    if hasattr(lib, "iso_chunk_slice"):
+        lib.iso_chunk_slice.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8)]
+        lib.iso_chunk_slice.restype = ctypes.c_int
+    if hasattr(lib, "iso_checked_rows"):
+        lib.iso_checked_rows.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int64)]
+        lib.iso_checked_rows.restype = ctypes.c_int
+    if hasattr(lib, "iso_csr_accum_disp_indexed_c"):
+        lib.iso_csr_accum_disp_indexed_c.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            c_i32p, c_vp, ctypes.c_int, c_vp, ctypes.c_int, c_i64p,
+            c_i32p, c_i32p, c_dp, c_u8p, c_dp, c_dp,
+        ]
+        lib.iso_csr_accum_disp_indexed_c.restype = None
+    if hasattr(lib, "iso_pages_pgf_integral_c"):
+        lib.iso_pages_pgf_integral_c.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int,
+            c_i32p, c_i32p, c_dp,
+            c_i64p, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8),
+            c_dp, c_dp, c_dp, c_dp, c_dp,
+            c_dp, c_dp, c_dp, c_dp, ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.iso_pages_pgf_integral_c.restype = None
+    if hasattr(lib, "iso_csr_pgf_integral_indexed_c"):
+        lib.iso_csr_pgf_integral_indexed_c.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int,
+            c_i32p, c_vp, ctypes.c_int, c_vp, ctypes.c_int, c_i64p,
+            c_i32p, c_i32p, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.iso_csr_pgf_integral_indexed_c.restype = None
+        if hasattr(lib, "iso_csr_pgf_summary_indexed_c"):
+            lib.iso_csr_pgf_summary_indexed_c.argtypes = lib.iso_csr_pgf_integral_indexed_c.argtypes[:-4] + [c_dp, ctypes.POINTER(ctypes.c_uint8)]
+            lib.iso_csr_pgf_summary_indexed_c.restype = None
+        if hasattr(lib, "law_cells_index_c"):
+            lib.law_cells_index_c.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, c_i64p, c_i64p, c_i64p, c_i64p]
+            lib.law_cells_index_c.restype = ctypes.c_int
+        if hasattr(lib, "law_cells_gather_c"):
+            lib.law_cells_gather_c.argtypes = [
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                c_i64p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+                c_i64p, c_i64p, c_dp, ctypes.POINTER(ctypes.c_uint32), c_dp, c_dp, c_dp, c_i64p,
+            ]
+            lib.law_cells_gather_c.restype = ctypes.c_int
+        if hasattr(lib, "law_cells_moment_c"):
+            lib.law_cells_moment_c.argtypes = [
+                ctypes.c_int64, ctypes.c_int64, c_i64p, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, c_i64p, c_i64p, c_dp, c_dp, c_dp,
+            ]
+            lib.law_cells_moment_c.restype = ctypes.c_int
+    if hasattr(lib, "iso_group_triples_add"):
+        lib.iso_group_triples_add.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
+        lib.iso_group_triples_add.restype = ctypes.c_int
     return lib
 
 
@@ -342,6 +393,8 @@ def accumulate_csr_chunk(Y, donor, stratum, K, D, G, C, L, S2, S3, count, backen
 
 
 def csr_donor_moments_zero_copy_cpp(Y, d_map_row, inv_L, w_row, wt_row, D_act: int):
+    if getattr(_NUMPY_ONLY, 'active', False):
+        return None
     """Zero-copy C++17+OpenMP donor-level moments for float32/float64/int CSR (int32 or int64 indices)."""
     lib = _load_cpp_lib()
     if lib is None or not (sp.isspmatrix_csr(Y) or isinstance(Y, sp.csr_array)):
@@ -387,6 +440,8 @@ def csr_donor_moments_zero_copy_cpp(Y, d_map_row, inv_L, w_row, wt_row, D_act: i
 
 
 def csr_scaled_ata_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bool, n_rows: int, n_cols: int, wt_sqrt_row, m_vec, work_buf=None):
+    if getattr(_NUMPY_ONLY, 'active', False):
+        return None
     """Zero-copy deterministic 64-block OpenMP (D_w X)^T (D_w X m) reusing work_buf across matvecs."""
     lib = _load_cpp_lib()
     m_c = np.ascontiguousarray(m_vec, dtype=np.float64)
@@ -406,6 +461,8 @@ def csr_scaled_ata_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bo
 
 
 def csr_scaled_proj_dense_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bool, n_rows: int, n_cols: int, inv_L, V_sc, shift_mu):
+    if getattr(_NUMPY_ONLY, 'active', False):
+        return None
     """Zero-copy OpenMP Z = (Y / L) @ V_sc - shift_mu (bit-exact across 1/4/8 threads, f32/f64 x i32/i64)."""
     lib = _load_cpp_lib()
     V_c = np.ascontiguousarray(V_sc, dtype=np.float64)
@@ -426,6 +483,8 @@ def csr_scaled_proj_dense_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_
     return Z_out
 
 def csr_scaled_ata_block_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bool, n_rows: int, n_cols: int, wt_sqrt_row, M_mat, work_buf=None):
+    if getattr(_NUMPY_ONLY, 'active', False):
+        return None
     """Zero-copy deterministic 64-block OpenMP multi-RHS (D_w X)^T (D_w X M) reading CSR once per B columns."""
     lib = _load_cpp_lib()
     M_c = np.ascontiguousarray(M_mat, dtype=np.float64)
@@ -455,6 +514,8 @@ def csr_accum_disp_tile_zero_copy_cpp(
     sum_ye_out: np.ndarray,
 ) -> bool:
     """Zero-copy donor-parallel OpenMP stratum-tiled dispersion accumulator."""
+    if getattr(_NUMPY_ONLY, 'active', False):
+        return False
     lib = _load_cpp_lib()
     if lib is None or Y_csr.data.dtype not in (np.float32, np.float64) or Y_csr.indices.dtype not in (np.int32, np.int64):
         return False
@@ -486,6 +547,8 @@ def csr_accum_disp_tile_zero_copy_cpp(
 
 
 def csr_scan_cpp(csr):
+    if getattr(_NUMPY_ONLY, 'active', False):
+        return None
     if getattr(_NUMPY_ONLY, 'active', False):
         return None
     """Row sums of a CSR matrix of floats, and what its values are: (all finite, smallest, largest, zeros stored, values that are no whole numbers). None: not available."""
@@ -565,3 +628,104 @@ def umi_rows_cpp(csr, logged, tolerances, *, convert=False, steps=None, certific
     return counts if convert else (steps, fractions)
 
 
+
+
+def csr_accum_disp_indexed_cpp(
+    Y_csr,
+    rows: np.ndarray,
+    donor_idx: np.ndarray,
+    state_idx: np.ndarray,
+    ell: np.ndarray,
+    first_k: int,
+    valid_kd: np.ndarray,
+    sum_y2_out: np.ndarray,
+    sum_ye_out: np.ndarray,
+) -> bool:
+    """Zero-copy state-indexed OpenMP dispersion accumulator visiting only rows of states first_k..first_k+B_k-1."""
+    if getattr(_NUMPY_ONLY, 'active', False):
+        return False
+    lib = _load_cpp_lib()
+    if lib is None or not hasattr(lib, "iso_csr_accum_disp_indexed_c"):
+        return False
+    if Y_csr.data.dtype not in (np.float32, np.float64) or Y_csr.indices.dtype not in (np.int32, np.int64):
+        return False
+    _, G = Y_csr.shape
+    B_k, D = valid_kd.shape
+    rows_c = np.ascontiguousarray(rows, dtype=np.int32)
+    indptr64 = Y_csr.indptr if Y_csr.indptr.dtype == np.int64 else np.ascontiguousarray(Y_csr.indptr, dtype=np.int64)
+    d_c = np.ascontiguousarray(donor_idx, dtype=np.int32)
+    s_c = np.ascontiguousarray(state_idx, dtype=np.int32)
+    e_c = np.ascontiguousarray(ell, dtype=np.float64)
+    v_c = np.ascontiguousarray(valid_kd, dtype=np.uint8)
+    lib.iso_csr_accum_disp_indexed_c(
+        int(rows_c.size), int(G), int(B_k), int(D), int(first_k),
+        rows_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.c_void_p(Y_csr.data.ctypes.data), int(Y_csr.data.dtype == np.float64),
+        ctypes.c_void_p(Y_csr.indices.ctypes.data), int(Y_csr.indices.dtype == np.int64),
+        indptr64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        s_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        e_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        v_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        sum_y2_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        sum_ye_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    return True
+
+
+
+def csr_pgf_integral_indexed_cpp(
+    Y_csr,
+    rows: np.ndarray,
+    donor_idx: np.ndarray,
+    state_idx: np.ndarray,
+    ell: np.ndarray,
+    target_k: int,
+    C_k: np.ndarray,
+    y2_k: np.ndarray,
+    d_out: np.ndarray,
+    b_out: np.ndarray,
+    a_out: np.ndarray,
+    has_unit_out: np.ndarray,
+) -> bool:
+    """Zero-copy state-indexed OpenMP leave-one-cell-out integrated PGF quadratic accumulator."""
+    if getattr(_NUMPY_ONLY, 'active', False):
+        return False
+    lib = _load_cpp_lib()
+    if lib is None or not hasattr(lib, "iso_csr_pgf_integral_indexed_c"):
+        return False
+    if Y_csr.data.dtype not in (np.float32, np.float64) or Y_csr.indices.dtype not in (np.int32, np.int64):
+        return False
+    _, G = Y_csr.shape
+    D = d_out.shape[0]
+    rows_c = np.ascontiguousarray(rows, dtype=np.int32)
+    indptr64 = Y_csr.indptr if Y_csr.indptr.dtype == np.int64 else np.ascontiguousarray(Y_csr.indptr, dtype=np.int64)
+    d_c = np.ascontiguousarray(donor_idx, dtype=np.int32)
+    s_c = np.ascontiguousarray(state_idx, dtype=np.int32)
+    e_c = np.ascontiguousarray(ell, dtype=np.float64)
+    Ck_c = np.ascontiguousarray(C_k, dtype=np.float64)
+    y2_c = np.ascontiguousarray(y2_k, dtype=np.float64)
+    args = (
+        int(rows_c.size), int(G), int(D), int(target_k),
+        rows_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.c_void_p(Y_csr.data.ctypes.data), int(Y_csr.data.dtype == np.float64),
+        ctypes.c_void_p(Y_csr.indices.ctypes.data), int(Y_csr.indices.dtype == np.int64),
+        indptr64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        s_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        e_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        Ck_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        y2_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    which = has_unit_out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+    first = d_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    if b_out is None and a_out is None:
+        if not hasattr(lib, "iso_csr_pgf_summary_indexed_c"):
+            return False
+        assert d_out.shape == (D, 4)
+        lib.iso_csr_pgf_summary_indexed_c(*args, first, which)
+    else:
+        lib.iso_csr_pgf_integral_indexed_c(
+            *args, first, b_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), a_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), which
+        )
+    return True

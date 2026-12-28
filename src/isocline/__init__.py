@@ -1,5 +1,6 @@
-"""Isocline: Zero-tuning donor-aware continuous single-cell and bulk differential expression."""
+"""ISOCLINE: Donor-level differential expression across single-cell and bulk counts."""
 from .api import bulk, de, IsoclineResult
+from ._meta import meta_de, MetaResult
 
-__version__ = "1.0.0"
-__all__ = ["bulk", "de", "IsoclineResult", "__version__"]
+__version__ = "1.1.0"
+__all__ = ["bulk", "de", "meta_de", "IsoclineResult", "MetaResult", "__version__"]

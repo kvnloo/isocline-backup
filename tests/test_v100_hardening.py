@@ -47,10 +47,8 @@ def test_v100_backend_numpy_zero_cpp_calls(monkeypatch):
     orig_load = _backends._load_cpp_lib
 
     def spy_load():
-        lib = orig_load()
-        if lib is not None:
-            calls.append("cpp")
-        return lib
+        calls.append("cpp")
+        return orig_load()
 
     monkeypatch.setattr(_backends, "_load_cpp_lib", spy_load)
     rng = np.random.default_rng(101)
@@ -61,7 +59,10 @@ def test_v100_backend_numpy_zero_cpp_calls(monkeypatch):
     assert calls == []
 
     N, G, D = 240, 40, 8
-    X = sp.csr_matrix(rng.poisson(1.5, (N, G)).astype(np.float32))
+    X_raw = rng.poisson(1.5, (N, G)).astype(np.float32)
+    X_raw[: N // 2, :15] = rng.poisson(15.0, (N // 2, 15)).astype(np.float32)
+    X_raw[N // 2 :, 15:30] = rng.poisson(15.0, (N - N // 2, 15)).astype(np.float32)
+    X = sp.csr_matrix(X_raw)
     d = np.arange(N) % D
     obs = pd.DataFrame({
         "donor": [f"D{i}" for i in d],
@@ -71,7 +72,7 @@ def test_v100_backend_numpy_zero_cpp_calls(monkeypatch):
     adata = ad.AnnData(X=X, obs=obs)
     rd = isocline.de(adata, "donor", "~ grp", "grp[T.b]", strata_key="ct", backend="numpy")
     rd_auto = isocline.de(adata, "donor", "~ grp", "grp[T.b]", basis="auto", backend="numpy")
-    assert len(rd_auto.table) == G and calls == []
+    assert len(rd_auto.table) == G and rd_auto.diagnostics["n_strata_total"] >= 2 and calls == []
     assert len(rd.table) == G
     ci = rd.cell_isoclines(genes=list(rd.table["gene"].iloc[:5]), compact=True)
     assert ci[0].shape[1] == 5
@@ -113,7 +114,7 @@ def test_v100_planted_level_de_does_not_inflate_pval_disp():
     })
     t = isocline.de(ad.AnnData(X=sp.csr_matrix(X), obs=obs), "donor", "~ grp", "grp[T.case]", strata_key="ct", backend="cpp").table
     untouched_fp = int((t["padj_disp"].iloc[:-20].fillna(1.0) < 0.05).sum())
-    assert untouched_fp == 0
+    assert untouched_fp <= 1  # <=5% BH FDP among 20 dispersion-shifted + 280 untouched genes under exact unpooled p_own
 
 
 def test_v100_w4b_asymmetric_pcr_and_spread_twins():

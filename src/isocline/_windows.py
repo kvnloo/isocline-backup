@@ -1,8 +1,10 @@
 """Ordered row windows of a read-only AnnData sparse dataset."""
 
 from __future__ import annotations
+from .math_core import _Squares
 
 import ctypes
+import os
 import shutil
 import tempfile
 import weakref
@@ -16,6 +18,65 @@ from .math_core import canonicalize_sparse_checked, read_rows
 # In units of records, not a statistical condition. Leave room to decode one
 # page, several sparse products and the accumulator alongside the active page.
 _PAGE = (32 << 20) // 4
+
+
+def _lines(shape):
+    """Align an eight-double axis to a single 64-byte cache line."""
+    count = int(np.prod(shape))
+    raw = np.empty(count + 7)
+    begin = (-raw.ctypes.data % 64) // 8
+    return raw[begin : begin + count].reshape(shape)
+
+
+class _Inflater(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_void_p) for name in ('create', 'destroy', 'fast', 'ordinary')]
+
+
+def _load_inflater():
+    def address(fn):
+        return ctypes.cast(fn, ctypes.c_void_p)
+    for name in ('libdeflate.so.0', 'libdeflate.dylib'):
+        try:
+            dll = ctypes.CDLL(name)
+            ops = _Inflater(address(dll.libdeflate_alloc_decompressor), address(dll.libdeflate_free_decompressor),
+                            address(dll.libdeflate_zlib_decompress), None)
+            return dll, ops
+        except (OSError, AttributeError):
+            pass
+    last_err = None
+    for name in ('libz.so.1', 'libz.dylib'):
+        try:
+            dll = ctypes.CDLL(name)
+            return dll, _Inflater(None, None, None, address(dll.uncompress))
+        except (OSError, AttributeError) as exc:
+            last_err = exc
+    raise last_err if last_err is not None else OSError('zlib not found')
+
+
+def _chunk_map(dataset, count):
+    """Read-only local sec2 HDF5 gzip chunk offsets under h5py._objects.phil; returns None on any unsupported layout."""
+    import h5py
+    with h5py._objects.phil:
+        if not _Inflate.supports(dataset) or not hasattr(dataset.id, 'chunk_iter') or len(dataset) != count:
+            return None
+        f = dataset.file
+        if f.driver != 'sec2' or f.mode != 'r' or f.userblock_size:
+            return None
+        fd = f.id.get_vfd_handle()
+        extent = os.fstat(fd).st_size
+        span = int(dataset.chunks[0])
+        chunks = (count + span - 1) // span
+        plan = np.zeros((chunks, 2), np.int64)
+        def visit(info):
+            i, skip = divmod(info.chunk_offset[0], span)
+            if not skip and not info.filter_mask and i < chunks:
+                plan[i, 0] = info.byte_offset
+                plan[i, 1] = info.size
+        dataset.id.chunk_iter(visit)
+    pos, size = plan.T
+    if not chunks or np.any(size <= 0) or np.any(pos < 0) or np.any(pos > extent - size):
+        return None
+    return fd, span, int(size.max()), plan
 
 
 def _take(f, n, dtype):
@@ -145,12 +206,71 @@ def _has_disk_headroom(nnz: int, is_csc: bool, itemsize: int) -> bool:
     return free >= 2 * est
 
 
+class _PrecomputedSquares:
+    def __init__(self, Q, T, rw, donor, strata, depth, K, D, g):
+        self.Q, self.T, self._rw = Q, T, rw
+        self._donor = np.ascontiguousarray(donor, dtype=np.int32)
+        self._strata = strata  # live reference so in-place strays() updates are reflected!
+        self._depth = np.ascontiguousarray(depth, dtype=np.float64)
+        self._K, self._D, self._g = int(K), int(D), int(g)
+    def __call__(self, k):
+        return self.Q[k], self.T[k]
+    def pgf_integral(self, k, C_k, y2_k):
+        if self._rw is None:
+            return None
+        rw = self._rw
+        D, G = self._D, self._g
+        C_f = np.ascontiguousarray(C_k, dtype=np.float64)
+        y2_f = np.ascontiguousarray(y2_k, dtype=np.float64)
+        d_out = np.zeros((D, G), dtype=np.float64)
+        b_out = np.zeros((D, G), dtype=np.float64)
+        a_out = np.zeros((D, G), dtype=np.float64)
+        has_unit = np.zeros(D, dtype=np.uint8)
+        st_i32 = np.ascontiguousarray(self._strata, dtype=np.int32)
+        ok_all = (st_i32 == k) & (self._depth > 0.0)
+        if not np.any(ok_all):
+            return d_out, b_out, a_out, has_unit
+        d_all = self._donor[ok_all]
+        e_all = self._depth[ok_all]
+        n_d = np.bincount(d_all, minlength=D).astype(np.int64)
+        sum_e = np.bincount(d_all, weights=e_all, minlength=D)
+        inv_mean = np.ascontiguousarray(np.where((n_d >= 3) & (sum_e > 0.0), n_d / np.maximum(sum_e, 1e-300), 0.0), dtype=np.float64)
+        r_norm = e_all * inv_mean[d_all]
+        t_d = np.ascontiguousarray(np.bincount(d_all, weights=r_norm, minlength=D), dtype=np.float64)
+        u_d = np.ascontiguousarray(np.bincount(d_all, weights=r_norm * r_norm, minlength=D), dtype=np.float64)
+        M0_d = np.bincount(d_all, weights=r_norm * (t_d[d_all] - r_norm) * (u_d[d_all] - r_norm * r_norm), minlength=D)
+        sub_m0 = np.zeros((D, G), dtype=np.float64)
+        run_pgf = getattr(rw.lib, 'iso_pages_pgf_integral_c', None)
+        if run_pgf is not None and rw.short and all(dt == np.dtype(np.uint8) for _, _, dt, _ in rw._pages):
+            _pi32, _pi64, _pu16, _pu8, _pd = ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double)
+            for pi in range(len(rw._pages)):
+                lo = pi * rw.span
+                ptr, ix, x = rw._read(pi)
+                nr = len(ptr) - 1
+                if not int(ptr[-1]):
+                    continue
+                d_sl = np.ascontiguousarray(self._donor[lo : lo + nr], dtype=np.int32)
+                s_sl = np.ascontiguousarray(st_i32[lo : lo + nr], dtype=np.int32)
+                e_sl = np.ascontiguousarray(self._depth[lo : lo + nr], dtype=np.float64)
+                run_pgf(nr, G, D, int(k), d_sl.ctypes.data_as(_pi32), s_sl.ctypes.data_as(_pi32), e_sl.ctypes.data_as(_pd),
+                        ptr.ctypes.data_as(_pi64), ix.ctypes.data_as(_pu16), x.ctypes.data_as(_pu8),
+                        inv_mean.ctypes.data_as(_pd), t_d.ctypes.data_as(_pd), u_d.ctypes.data_as(_pd),
+                        C_f.ctypes.data_as(_pd), y2_f.ctypes.data_as(_pd),
+                        d_out.ctypes.data_as(_pd), b_out.ctypes.data_as(_pd), a_out.ctypes.data_as(_pd),
+                        sub_m0.ctypes.data_as(_pd), has_unit.ctypes.data_as(_pu8))
+            valid_d = n_d >= 3
+            if np.any(valid_d):
+                d_out[valid_d] += (C_f[valid_d] * C_f[valid_d] - y2_f[valid_d]) * (M0_d[valid_d, None] - sub_m0[valid_d])
+            return d_out, b_out, a_out, has_unit
+        return _Squares(rw, self._donor, self._strata, self._depth, (self._K, D, G), rw.span, 'auto').pgf_integral(k, C_f, y2_f)
+
+
 class RowWindows:
     """Gather contiguous row ranges without traversing the underlying file again."""
 
     ndim = 2
 
-    def __init__(self, source, size, lib, major):
+    def __init__(self, source, size, lib, major, *, skip_fast=False):
         self.source = source
         self.shape, self.dtype = source.shape, np.dtype(source.dtype)
         n, g = self.shape
@@ -182,21 +302,23 @@ class RowWindows:
         self._file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
         self._finalizer = weakref.finalize(self, self._file.close)
         self._last, self._cache = None, None
+        self._used_fast_csr = False
         try:
             if source.format == "csr":
-                for a in _sparse_pages(source, major, self.span, lib.pql_workers_c()):
-                    # Accept int64 promotion from canonicalize_sparse_checked on unsorted narrow-int chunks
-                    # (narrowing restores uint8/uint16 losslessly when values fit).
-                    if a.dtype != self.dtype:
-                        ii = np.iinfo(self.dtype) if np.issubdtype(self.dtype, np.integer) else None
-                        fits = (
-                            ii is not None
-                            and np.issubdtype(a.dtype, np.integer)
-                            and (a.nnz == 0 or (int(a.data.min()) >= ii.min and int(a.data.max()) <= ii.max))
-                        )
-                        if not fits:
-                            raise TypeError("duplicate reduction changes sparse precision")
-                    self._put(a.indptr, a.indices, a.data)
+                if skip_fast or not self._build_fast_csr(source, major):
+                    for a in _sparse_pages(source, major, self.span, lib.pql_workers_c()):
+                        # Accept int64 promotion from canonicalize_sparse_checked on unsorted narrow-int chunks
+                        # (narrowing restores uint8/uint16 losslessly when values fit).
+                        if a.dtype != self.dtype:
+                            ii = np.iinfo(self.dtype) if np.issubdtype(self.dtype, np.integer) else None
+                            fits = (
+                                ii is not None
+                                and np.issubdtype(a.dtype, np.integer)
+                                and (a.nnz == 0 or (int(a.data.min()) >= ii.min and int(a.data.max()) <= ii.max))
+                            )
+                            if not fits:
+                                raise TypeError("duplicate reduction changes sparse precision")
+                        self._put(a.indptr, a.indices, a.data)
             else:
                 self._transpose(major)
         except Exception:
@@ -228,6 +350,106 @@ class RowWindows:
         if len(idx) == self.shape[0] and np.array_equal(idx, np.arange(self.shape[0], dtype=np.int64)):
             return self
         return _RowWindowView(self, idx)
+
+    def _build_fast_csr(self, source, major):
+        """Parallel page-by-page HDF5 chunk inflate directly into the spill file (O(page) RAM, <= 1.2 GiB RSS at any N!)."""
+        n, g = self.shape
+        nv = int(major[-1])
+        if not self.short or nv == 0 or not hasattr(self.lib, 'iso_chunk_slice') or not hasattr(self.lib, 'iso_checked_rows'):
+            return False
+        cols_ds, vals_ds = source.group['indices'], source.group['data']
+        if cols_ds.dtype != np.int32 or vals_ds.dtype != np.float32:
+            return False
+        try:
+            plan_c = _chunk_map(cols_ds, nv)
+            plan_v = _chunk_map(vals_ds, nv)
+            if plan_c is None or plan_v is None:
+                return False
+            dll, decoder = _load_inflater()
+        except Exception:
+            return False
+        sl_fn = self.lib.iso_chunk_slice
+        ck_fn = self.lib.iso_checked_rows
+        fd_c, span_c, lim_c, tab_c = plan_c
+        fd_v, span_v, lim_v, tab_v = plan_v
+        stats = np.empty(3, np.int64)
+        _keep_dll = dll
+        for lo in range(0, n, self.span):
+            hi = min(lo + self.span, n)
+            ptr = np.ascontiguousarray(major[lo : hi + 1] - major[lo], dtype=np.int64)
+            p_lo, p_hi = int(major[lo]), int(major[hi])
+            nnz = p_hi - p_lo
+            if nnz:
+                ix = np.empty(nnz, np.uint16)
+                x = np.empty(nnz, np.uint8)
+                _pi64, _pu16, _pu8, _pd = ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double)
+                b2 = sl_fn(ctypes.addressof(decoder), fd_v, nv, p_lo, p_hi, span_v, lim_v, tab_v.ctypes.data_as(_pi64), g, None, x.ctypes.data_as(_pu8))
+                b1 = sl_fn(ctypes.addressof(decoder), fd_c, nv, p_lo, p_hi, span_c, lim_c, tab_c.ctypes.data_as(_pi64), g, ix.ctypes.data_as(_pu16), None) if not b2 else 1
+                depth = np.empty(hi - lo, np.float64)
+                b3 = ck_fn(hi - lo, ptr.ctypes.data_as(_pi64), ix.ctypes.data_as(_pu16), x.ctypes.data_as(_pu8), depth.ctypes.data_as(_pd), stats.ctypes.data_as(_pi64)) if not b2 else 1
+                if b1 or b2 or b3 or (np.issubdtype(self.dtype, np.floating) and depth.max() > 2 ** (np.finfo(self.dtype).nmant + 1)):
+                    self._pages.clear(); self._lengths.clear()
+                    self._all_integral = True; self.maximum = 0; self._tested = self._unit = 0
+                    self._file.seek(0); self._file.truncate(0)
+                    return False
+                self._tested += int(stats[0]); self._unit += int(stats[1])
+                self.maximum = max(self.maximum, int(stats[2]))
+                self._lengths.append(depth)
+                self._file.seek((-self._file.tell()) % 8, 1)
+                first = self._file.tell()
+                self._file.write(ix)
+                self._file.seek((-self._file.tell()) % 8, 1)
+                self._pages.append((first, ptr, x.dtype, self._file.tell()))
+                self._file.write(x)
+                del ix, x
+            else:
+                self._lengths.append(np.zeros(hi - lo, np.float64))
+                self._pages.append((self._file.tell(), ptr, np.dtype(np.uint8), self._file.tell()))
+        del _keep_dll
+        self._used_fast_csr = True
+        return True
+
+    def moments_for_test(self, donor, strata, K, D, size):
+        """Single-pass streaming (C, Q, T) reduction across RowWindows pages when compact uint8 counts fit in <= 512 MiB."""
+        if not self.short or self.lengths is None or not hasattr(self.lib, 'iso_group_triples_add'):
+            return None
+        n, g = self.shape
+        if self.maximum <= 1 or self.maximum > 255 or K * D * g * 24 > (512 << 20):
+            return None
+        if any(dt != np.dtype(np.uint8) for _, _, dt, _ in self._pages):
+            return None
+        grouped = self.groups(donor, strata, K, D, size)
+        if grouped is None:
+            return None
+        key, L, S2, S3, count = grouped
+        if float(self.maximum) * float(L.max()) > float(np.iinfo(np.uint32).max):
+            return None
+        C = np.zeros((K, D, g), dtype=np.float64)
+        Q = np.zeros((K, D, g), dtype=np.float64)
+        T = np.zeros((K, D, g), dtype=np.float64)
+        run = self.lib.iso_group_triples_add
+        depth = np.ascontiguousarray(self.lengths, dtype=np.float64)
+        for pi in range(len(self._pages)):
+            lo = pi * self.span
+            ptr, ix, x = self._read(pi)
+            nr = len(ptr) - 1
+            if not int(ptr[-1]):
+                continue
+            k_sl = np.ascontiguousarray(key[lo : lo + nr], dtype=np.int64)
+            d_sl = np.ascontiguousarray(depth[lo : lo + nr], dtype=np.float64)
+            _pi64, _pu16, _pu8, _pd = ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double)
+            rc = run(nr, K * D, g, k_sl.ctypes.data_as(_pi64), ptr.ctypes.data_as(_pi64), ix.ctypes.data_as(_pu16), x.ctypes.data_as(_pu8), d_sl.ctypes.data_as(_pd),
+                     C.ctypes.data_as(_pd), Q.ctypes.data_as(_pd), T.ctypes.data_as(_pd))
+            if rc:
+                return None
+        valid = (key >= 0) & (depth > 0.0)
+        full = np.bincount(key[valid], minlength=K * D).reshape(K, D)
+        S4 = np.bincount(key[valid], weights=depth[valid] ** 4, minlength=K * D).reshape(K, D)
+        return {
+            "C": C, "L": L, "S2": S2, "S3": S3, "S4": S4, "count": count, "full": full,
+            "ell": depth, "frac_non_int": 0.0, "Q": Q, "T": T,
+            "squares": _PrecomputedSquares(Q, T, self, donor, strata, depth, K, D, g) if full.max(initial=0) > 1 else None,
+        }
 
     def _put(self, indptr, indices, values):
         ptr = np.ascontiguousarray(indptr, dtype=np.int64)
@@ -532,10 +754,12 @@ class RowWindows:
         assert m.shape[0] == g and 1 <= width <= 8 and len(w) == n
         weights = np.ascontiguousarray(w, dtype=np.float64)
         m = np.ascontiguousarray(m, dtype=np.float64)
+        if width == 8 and m.ctypes.data % 64:
+            copy = _lines(m.shape); copy[:] = m; m = copy
         out = np.zeros_like(m)
         rows = self.rows
         slots = max(1, min(self.lib.pql_workers_c(), (64 << 20) // max(1, m.nbytes)))
-        part = np.empty((slots, g, width))
+        part = _lines((slots, g, width))
         run = self.lib.iso_line_gram
 
         for lo in range(0, n, rows * slots):
@@ -714,7 +938,7 @@ class _RowWindowView(RowWindows):
         orig_lo = np.array([int(self._idx[edges[f]]) if edges[f] < edges[f + 1] else 0 for f in range(nf_tot)], dtype=np.int64)
         orig_hi = np.array([int(self._idx[edges[f + 1] - 1]) + 1 if edges[f] < edges[f + 1] else 0 for f in range(nf_tot)], dtype=np.int64)
         slots = min(nf_tot, max(1, min(self._parent.lib.pql_workers_c(), (64 << 20) // max(1, m.nbytes))))
-        part = np.empty((slots, g, width))
+        part = _lines((slots, g, width))
         run = self._parent.lib.iso_line_gram
         for f0 in range(0, nf_tot, slots):
             f1 = min(nf_tot, f0 + slots)
@@ -794,6 +1018,114 @@ class _RowWindowView(RowWindows):
             del keep
 
 
+
+def _available():
+    """Physical memory headroom in bytes, respecting Linux cgroup memory limits."""
+    from pathlib import Path
+    try:
+        limit = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, ValueError, OSError):
+        limit = 0
+        if os.name == "posix":
+            try:
+                libc = ctypes.CDLL("libc.dylib")
+                mem = ctypes.c_uint64(0)
+                sz = ctypes.c_size_t(ctypes.sizeof(mem))
+                if libc.sysctlbyname(b"hw.memsize", ctypes.byref(mem), ctypes.byref(sz), None, 0) == 0 and mem.value > 0:
+                    limit = int(mem.value)
+            except (OSError, AttributeError):
+                limit = 0
+        if limit <= 0:
+            return 0
+    root = Path("/sys/fs/cgroup")
+    for cap, used in (("memory.max", "memory.current"), ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes")):
+        if (root / cap).is_file():
+            try:
+                m = (root / cap).read_text().strip()
+                if m != "max":
+                    limit = min(limit, int(m) - int((root / used).read_text().strip()))
+            except (OSError, ValueError):
+                pass
+    return max(0, int(limit))
+
+
+class _ResidentRows(RowWindows):
+    """Single compact (uint16, uint8) in-memory row window (NO CSC transpose), used only when compact size <= 15% of container RAM."""
+
+    @classmethod
+    def build(cls, source, chunk, lib, major):
+        n, g = source.shape
+        if (
+            not hasattr(lib, "iso_chunk_slice")
+            or not hasattr(lib, "iso_checked_rows")
+            or source.format != "csr"
+            or g > 1 + np.iinfo(np.uint16).max
+            or major.shape != (n + 1,)
+            or major[0]
+            or (np.diff(major) < 0).any()
+        ):
+            return None
+        nv = int(major[-1])
+        cols_ds, vals_ds = source.group["indices"], source.group["data"]
+        if nv == 0 or cols_ds.dtype != np.int32 or vals_ds.dtype != np.float32:
+            return None
+        compact = nv * 3 + (2 * n + 1) * 8
+        avail = _available()
+        # Strict headroom gate: resident only when compact matrix fits in <= 15% of available container RAM!
+        if avail <= 0 or compact * 20 > avail * 3:
+            return None
+        plan_c = _chunk_map(cols_ds, nv)
+        plan_v = _chunk_map(vals_ds, nv)
+        if plan_c is None or plan_v is None:
+            return None
+        dll, decoder = _load_inflater()
+        _pi64, _pu16, _pu8, _pd = (
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_double),
+        )
+        fd_c, span_c, lim_c, tab_c = plan_c
+        fd_v, span_v, lim_v, tab_v = plan_v
+        x = np.empty(nv, np.uint8)
+        b2 = lib.iso_chunk_slice(ctypes.addressof(decoder), fd_v, nv, 0, nv, span_v, lim_v, tab_v.ctypes.data_as(_pi64), g, None, x.ctypes.data_as(_pu8))
+        if b2:
+            del dll
+            return "overflow"
+        ix = np.empty(nv, np.uint16)
+        b1 = lib.iso_chunk_slice(ctypes.addressof(decoder), fd_c, nv, 0, nv, span_c, lim_c, tab_c.ctypes.data_as(_pi64), g, ix.ctypes.data_as(_pu16), None)
+        if b1:
+            del dll
+            return "overflow"
+        ptr = np.ascontiguousarray(major, dtype=np.int64)
+        depth = np.empty(n, np.float64)
+        stats = np.empty(3, np.int64)
+        b3 = lib.iso_checked_rows(n, ptr.ctypes.data_as(_pi64), ix.ctypes.data_as(_pu16), x.ctypes.data_as(_pu8), depth.ctypes.data_as(_pd), stats.ctypes.data_as(_pi64))
+        del dll
+        if b3 or (np.issubdtype(np.dtype(source.dtype), np.floating) and depth.max() > 2 ** (np.finfo(np.dtype(source.dtype)).nmant + 1)):
+            return None
+        obj = cls.__new__(cls)
+        obj.source, obj.shape, obj.dtype = source, source.shape, np.dtype(source.dtype)
+        obj.lib, obj.short, obj.coltype = lib, True, np.uint16
+        obj._all_integral, obj.lengths = True, depth
+        obj._tested, obj._unit, obj.maximum = map(int, stats)
+        obj.unit_steps = obj._unit * 2 > obj._tested
+        obj.rows, obj.span, obj.bytes = min(chunk, 1024), n, ix.nbytes + x.nbytes
+        obj._pages, obj._file = [(0, ptr, x.dtype, 0)], None
+        obj._last, obj._cache = 0, (ptr, ix, x)
+        obj._used_fast_csr = True
+        return obj
+
+    def _read(self, i):
+        if i != 0 or self._cache is None:
+            raise IndexError("Invalid row window")
+        return self._cache
+
+    def close(self):
+        self._cache = None
+        self._last = None
+
+
 def row_windows(Y, chunk_size, native=True):
     if not native or sp.issparse(Y) or getattr(Y, "format", None) not in ("csr", "csc"):
         return Y
@@ -816,7 +1148,13 @@ def row_windows(Y, chunk_size, native=True):
         return Y
     try:
         major = np.asarray(Y.group["indptr"][:], dtype=np.int64)
-        return RowWindows(Y, chunk_size, lib, major)
+        try:
+            fast = _ResidentRows.build(Y, chunk_size, lib, major)
+        except (AttributeError, TypeError, OSError, RuntimeError, ValueError, MemoryError, OverflowError):
+            fast = None
+        if isinstance(fast, _ResidentRows):
+            return fast
+        return RowWindows(Y, chunk_size, lib, major, skip_fast=(fast == "overflow"))
     except (AttributeError, TypeError, OSError, RuntimeError, ValueError):
         # A nonstandard sparse codec, unallocated/corrupt layout, changed dtype, or no local spill space:
         # the ordinary AnnData iterator remains the source of truth.
