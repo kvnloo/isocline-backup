@@ -388,7 +388,7 @@ def _rare_genes_first(Y, chunk_size):
     return _ScaledColumns(Y, w), total
 
 
-def _automatic_states(Y, donor_idx, D, X, block_id, total, binary, chunk_size):
+def _automatic_states(Y, donor_idx, D, X, block_id, total, binary, chunk_size, native=True):
     """States of cells, found without looking at the arms: correlations between genes within donors give a chart, splits that many donors share give the
     states. Patients, not their samples, vote when all samples of a patient have the same design."""
     if Y.shape[0] == 0:
@@ -401,7 +401,7 @@ def _automatic_states(Y, donor_idx, D, X, block_id, total, binary, chunk_size):
         _, first, inv = np.unique(block_id, return_index=True, return_inverse=True)
         if np.array_equal(X, X[first[inv.ravel()]]):
             voter = block_id[donor_idx]
-    states, K = find_states(Y, chart, total, voter, axes=info.get("V_sc"), chunk_size=chunk_size)
+    states, K = find_states(Y, chart, total, voter, axes=info.get("V_sc"), chunk_size=chunk_size, native=native)
     return states, K, {"state_geometry_rank": int(info["rank"]), "state_geometry_resolved": True}
 
 
@@ -571,7 +571,7 @@ def _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadat
                 f"Dropped {np.sum(~full)} zero-total (all-zero) cells ({100.0 * np.mean(~full):.2f}%) before arm-blind state partitioning.", UserWarning, stacklevel=3)
             keep = np.flatnonzero(full)
             Y, donor_idx, total = Y[keep], donor_idx[keep], total[keep]
-        strata, K, found = _automatic_states(Y, donor_idx, D, np.column_stack([X0, X1]), block_id, total, binary, chunk_size)
+        strata, K, found = _automatic_states(Y, donor_idx, D, np.column_stack([X0, X1]), block_id, total, binary, chunk_size, native=(b != 'numpy'))
         info.update(found)
         names = [f"state_{k}" for k in range(K)]
     elif basis in adata.obsm:
@@ -594,7 +594,7 @@ def _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadat
     def add_up():
         st = compute_strata_sufficient_stats(Y, donor_idx, strata, K=K, D=D, backend=b, chunk_size=chunk_size)
         if auto and K > 1:
-            strays(st, strata, donor_idx)
+            strays(st, strata, donor_idx, native=(b != 'numpy'))
         _pack_state_buffers(st)
         return st
 
